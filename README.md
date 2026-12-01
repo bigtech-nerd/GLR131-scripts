@@ -71,6 +71,6 @@ quarantined files to `C:\CP_Quarantine`. Reboot afterwards: LSA protection and t
   those on a real VM.
 * **Windows (both scripts):** every section was run in a sandbox that redirects registry writes and records system changes, while
   keeping each real cmdlet's parameter checks. It produced zero errors, and PSScriptAnalyzer reports no findings.
-  It has not been run on a real Windows Server 2022 machine yet, so try it on a training VM first.
+  Neither has been run on a real Windows Server 2022 or Windows 11 machine yet, so try each on a training VM first.
 
 Use these only on CyberPatriot images or other systems you are authorized to administer.
