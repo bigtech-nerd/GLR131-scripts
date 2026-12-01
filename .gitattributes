@@ -1,0 +1,4 @@
+# bash breaks on CRLF ($'\r': command not found) - Linux scripts always check out with LF
+*.sh   text eol=lf
+*.ps1  text eol=crlf
+*.md   text
