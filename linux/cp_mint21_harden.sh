@@ -23,6 +23,9 @@
 #  - software archives (pyrdp-master.zip, brutus*.zip...) in /usr/games, /opt and /home offered for removal
 #  - more prohibited packages (amule, doona, xprobe, ophcrack, qbittorrent...); perl/python3 protected (penalty)
 #  - more packages force-updated (vsftpd, thunderbird, gimp, firefox) when installed
+# v5c: purge guard fixed (apt "Purg" lines), FTP mode question (anonymous-only / local / both), tcp_rfc1337.
+# v5: README-required packages and services installed+started (X2Go, Apache...), MySQL/PHP/Samba hardening,
+#  browser policies (menu 23), snap refresh, dpkg --verify reinstall, ld.so.preload + timer checks, minlen 14.
 # v4 (tested end-to-end in Debian 12 and Ubuntu 22.04 containers): merged-/usr package detection fixed, hidden UID-0
 #  accounts and direct sudoers grants handled, menu 22 = CIS Level 1 extras (SSH crypto, audit rules, /dev/shm,
 #  time sync, module blacklists, dot files, log perms, ufw loopback, pwquality, optional AIDE / USB storage)
@@ -54,7 +57,7 @@ ALL_AUTH=()
 USERS_COLLECTED=0
 SERVICES_ASKED=0
 APT_UPDATED=0
-httpYN=""; dbYN=""; sambaYN=""; ftpYN=""; mailYN=""; printYN=""; dnsYN=""; telnetYN=""
+httpYN=""; dbYN=""; sambaYN=""; ftpYN=""; ftpMode=local; mailYN=""; printYN=""; dnsYN=""; telnetYN=""
 sshYN=""    # asked in ask_services (default keep: removing a required SSH server is a -5 penalty)
 REQ_PKGS=()      # extra packages the README says are required (never purged)
 GROUP_ADDS=()    # "group:user" pairs added by sec_groups (re-checked at the end)
@@ -112,6 +115,82 @@ drop_service() { # drop_service "label" "unit1 unit2" "pkg1 pkg2"
 
 # True if an installed package owns this file. Debian 12 / Ubuntu 22.04 are merged-/usr: dpkg may record
 # /bin/bash while the running path is /usr/bin/bash (or the reverse), so every spelling is tried.
+protect_family() { # protect_family 'regex'  -> every installed package whose name matches is never purged
+    local p
+    while read -r p; do
+        [[ -n "$p" ]] && ! inArray "$p" "${KEEP_PKGS[@]}" && KEEP_PKGS+=("$p")
+    done < <(dpkg-query -W -f='${Package} ${Status}\n' 2>/dev/null | awk '$NF=="installed"{print $1}' | grep -E "$1")
+    keepPkgsManual
+}
+
+ensure_running() { # ensure_running "label" pkg unit   (a README-required service must be installed AND running)
+    local label="$1" pkg="$2" unit="$3"
+    if ! isInstalled "$pkg"; then
+        yesno "$label is required by the README but $pkg is not installed. Install it now?" || return 1
+        aptq "$pkg" || { printError "Could not install $pkg (no network?)."; return 1; }
+        printStatus "Installed $pkg"
+    fi
+    KEEP_PKGS+=("$pkg"); apt-mark manual "$pkg" >/dev/null 2>&1
+    systemctl unmask "$unit" >/dev/null 2>&1
+    systemctl enable --now "$unit" >/dev/null 2>&1
+    systemctl is-active --quiet "$unit" && printStatus "$label ($unit) installed, enabled and running." || printWarning "$label ($unit) is not running - check: systemctl status $unit"
+}
+
+# Browser security settings are scored as "Application Security" (pop-ups, deceptive-site warnings, add-on install
+# warnings, saved passwords). Enterprise policy files enforce them for every user and survive browser updates.
+sec_browsers() {
+    printSection "BROWSER SECURITY POLICIES (Firefox / Chromium / Chrome)"
+    local d wrote=0
+    local FF='{
+  "policies": {
+    "DisableTelemetry": true,
+    "DisableFirefoxStudies": true,
+    "DisablePocket": true,
+    "PopupBlocking": { "Default": true, "Locked": true },
+    "EnableTrackingProtection": { "Value": true, "Locked": true, "Cryptomining": true, "Fingerprinting": true },
+    "HttpsOnlyMode": "enabled",
+    "OfferToSaveLogins": false,
+    "PasswordManagerEnabled": false,
+    "DisablePasswordReveal": true,
+    "ExtensionUpdate": true,
+    "AppAutoUpdate": true,
+    "Preferences": {
+      "browser.safebrowsing.malware.enabled": { "Value": true, "Status": "locked" },
+      "browser.safebrowsing.phishing.enabled": { "Value": true, "Status": "locked" },
+      "browser.safebrowsing.downloads.enabled": { "Value": true, "Status": "locked" },
+      "browser.safebrowsing.downloads.remote.block_potentially_unwanted": { "Value": true, "Status": "locked" },
+      "browser.safebrowsing.downloads.remote.block_uncommon": { "Value": true, "Status": "locked" },
+      "xpinstall.whitelist.required": { "Value": true, "Status": "locked" },
+      "dom.disable_open_during_load": { "Value": true, "Status": "locked" },
+      "signon.rememberSignons": { "Value": false, "Status": "locked" }
+    }
+  }
+}'
+    # /etc/firefox/policies is read by firefox-esr, the Mozilla .deb and the snap; distribution/ is the per-install copy
+    for d in /etc/firefox/policies /usr/lib/firefox-esr/distribution /usr/lib/firefox/distribution /opt/firefox/distribution; do
+        if [[ "$d" == /etc/firefox/policies ]] || [[ -d "$(dirname "$d")" ]]; then
+            mkdir -p "$d"; backup_file "$d/policies.json"; printf '%s\n' "$FF" > "$d/policies.json"; chmod 644 "$d/policies.json"; wrote=1
+        fi
+    done
+    [[ $wrote -eq 1 ]] && printStatus "Firefox: pop-ups blocked, Safe Browsing on, add-on install warning, no saved passwords (locked)."
+    local CR='{
+  "SafeBrowsingProtectionLevel": 1,
+  "DefaultPopupsSetting": 2,
+  "DownloadRestrictions": 1,
+  "PasswordManagerEnabled": false,
+  "PasswordLeakDetectionEnabled": true,
+  "SafeBrowsingExtendedReportingEnabled": false,
+  "MetricsReportingEnabled": false,
+  "BrowserSignin": 0,
+  "AlternateErrorPagesEnabled": false
+}'
+    for d in /etc/chromium/policies/managed /etc/opt/chrome/policies/managed /etc/opt/edge/policies/managed; do
+        mkdir -p "$d"; printf '%s\n' "$CR" > "$d/cp-security.json"; chmod 644 "$d/cp-security.json"
+    done
+    printStatus "Chromium/Chrome/Edge: Safe Browsing on, pop-ups blocked, dangerous downloads blocked, no saved passwords."
+    printWarning "Restart any open browser so it picks up the policies (Firefox: about:policies to confirm)."
+}
+
 pkgOwned() {
     local f="$1" r alt
     dpkg -S "$f" >/dev/null 2>&1 && return 0
@@ -141,13 +220,20 @@ safe_purge() { # safe_purge pkg...
     local want=() p sim
     for p in "$@"; do isInstalled "$p" && want+=("$p"); done
     [[ ${#want[@]} -eq 0 ]] && return 0
-    sim=$(apt-get -s purge "${want[@]}" 2>/dev/null | awk '/^Remv/{print $2}')
+    sim=$(apt-get -s purge "${want[@]}" 2>/dev/null | awk '/^(Remv|Purg) /{print $2}')
     for p in $sim; do
         if inArray "$p" "${KEEP_PKGS[@]}"; then
             printError "Purging ${want[*]} would also REMOVE protected package $p - NOT purging."
             return 1
         fi
     done
+    # Anything apt would remove BEYOND the packages asked for (e.g. purging socat drags out mariadb-server on Ubuntu)
+    local extra=()
+    for p in $sim; do inArray "$p" "${want[@]}" || extra+=("$p"); done
+    if [[ ${#extra[@]} -gt 0 ]]; then
+        printWarning "Purging ${want[*]} would ALSO remove: ${extra[*]}"
+        yesno "Remove those too? (no = skip this purge; say no if any of them is README-required)" || { printWarning "Skipped purging ${want[*]}"; return 1; }
+    fi
     apt-get purge -y "${want[@]}" >/dev/null 2>&1 && printStatus "Purged: ${want[*]}"
 }
 
@@ -208,7 +294,7 @@ apply_pam_tweaks() {
             pam-auth-update --enable pwquality --force >/dev/null 2>&1
         fi
         if grep -qE '^[[:space:]]*password[[:space:]].*pam_pwquality\.so' "$cp"; then
-            sed -i -E '/^[[:space:]]*password[[:space:]].*pam_pwquality\.so/ { s/[[:space:]]+minlen=[0-9]+//g; s/[[:space:]]+$//; s/$/ minlen=12/ }' "$cp"
+            sed -i -E '/^[[:space:]]*password[[:space:]].*pam_pwquality\.so/ { s/[[:space:]]+minlen=[0-9]+//g; s/[[:space:]]+$//; s/$/ minlen=14/ }' "$cp"
             grep -E 'pam_pwquality\.so' "$cp" | grep -q 'retry=' || sed -i -E '/^[[:space:]]*password.*pam_pwquality\.so/ s/$/ retry=3/' "$cp"
         else
             printWarning "pam_pwquality is not in $cp - minimum length only enforced through pwquality.conf."
@@ -217,7 +303,7 @@ apply_pam_tweaks() {
     sed -i 's/ remember=[0-9]*//g' "$cp"
     sed -i '/^[^#]*pam_unix\.so/ s/$/ remember=5/' "$cp"
     # Some keys (CP-19 Mint) check minlen on the pam_unix line instead of pam_pwquality: set it on both.
-    sed -i -E '/^[[:space:]]*password[[:space:]].*pam_unix\.so/ { s/[[:space:]]+minlen=[0-9]+//g; s/$/ minlen=12/ }' "$cp"
+    sed -i -E '/^[[:space:]]*password[[:space:]].*pam_unix\.so/ { s/[[:space:]]+minlen=[0-9]+//g; s/$/ minlen=14/ }' "$cp"
     sed -i 's/nullok_secure//g; s/\bnullok\b//g' /etc/pam.d/common-auth
 }
 
@@ -247,6 +333,13 @@ ask_services() {
     yesno "Keep MySQL/MariaDB?"         && dbYN=yes    || dbYN=no
     yesno "Keep Samba?"                 && sambaYN=yes || sambaYN=no
     yesno "Keep FTP?"                   && ftpYN=yes   || ftpYN=no
+    ftpMode=local
+    if [[ $ftpYN == yes ]]; then
+        local m
+        echo "How does the README say FTP is used? (CP19 Mint Training 2 scored 'FTP users must logon as anonymous')"
+        read -r -p "  (L)ocal user accounts [default] / (A)nonymous only / (B)oth: " m </dev/tty
+        case "${m,,}" in a|anon|anonymous) ftpMode=anon ;; b|both) ftpMode=both ;; *) ftpMode=local ;; esac
+    fi
     yesno "Keep a mail server (postfix/exim4/dovecot)?" && mailYN=yes || mailYN=no
     yesno "Keep printing (CUPS)?"       && printYN=yes || printYN=no
     yesno "Keep a DNS server (bind9)?"  && dnsYN=yes   || dnsYN=no
@@ -261,10 +354,16 @@ ask_services() {
 ask_required_pkgs() {
     local p
     echo -e "\n${YELLOW}Packages the README says are REQUIRED (defaults already protected: ${KEEP_PKGS[*]}).${NC}"
-    echo "Space-separated, blank = none (e.g. the required default browser):"
+    echo "Space-separated, blank = none (e.g. the required browser, x2goserver). Missing ones are offered for install:"
     read -r -a REQ_PKGS </dev/tty
     for p in "${REQ_PKGS[@]}"; do
-        if isInstalled "$p"; then KEEP_PKGS+=("$p"); else printWarning "$p is not installed - nothing to protect."; fi
+        if ! isInstalled "$p"; then
+            # e.g. CP18 Ubuntu "X2Go has been installed": the README asks for software that is missing
+            if yesno "$p is REQUIRED by the README but not installed. Install it now?"; then
+                aptq "$p" && printStatus "Installed required package $p" || printError "Could not install $p (check the name / network)."
+            fi
+        fi
+        isInstalled "$p" && KEEP_PKGS+=("$p")
     done
     keepPkgsManual
 }
@@ -361,16 +460,19 @@ EOF
         fi
         printStatus "LightDM: guest login and autologin disabled."
     fi
-    if [[ -f /etc/gdm3/daemon.conf ]]; then
-        set_gdm() {
-            local k="$1" v="$2" f=/etc/gdm3/daemon.conf
-            if grep -qE "^\s*#?\s*$k\s*=" "$f"; then sed -i -E "s|^\s*#?\s*$k\s*=.*|$k=$v|" "$f"
-            else sed -i "/^\[daemon\]/a $k=$v" "$f"; fi
-        }
-        set_gdm AutomaticLoginEnable false
-        set_gdm TimedLoginEnable false
-        printStatus "GDM3: automatic and timed login disabled."
-    fi
+    # Debian keeps GDM settings in daemon.conf, Ubuntu in custom.conf
+    local gf
+    for gf in /etc/gdm3/daemon.conf /etc/gdm3/custom.conf; do
+        [[ -f "$gf" ]] || continue
+        backup_file "$gf"
+        grep -q '^\[daemon\]' "$gf" || printf '\n[daemon]\n' >> "$gf"
+        local k
+        for k in AutomaticLoginEnable TimedLoginEnable; do
+            if grep -qE "^\s*#?\s*$k\s*=" "$gf"; then sed -i -E "s|^\s*#?\s*$k\s*=.*|$k=false|" "$gf"
+            else sed -i "/^\[daemon\]/a $k=false" "$gf"; fi
+        done
+        printStatus "GDM3 ($gf): automatic and timed login disabled."
+    done
     grep -rE '^\s*User\s*=\s*\S' /etc/sddm.conf /etc/sddm.conf.d/ 2>/dev/null && printWarning "SDDM autologin may be set above - review it."
 
     # --- UID 0 check ---
@@ -499,10 +601,10 @@ sec_password_policy() {
     useradd -D -f 30 2>/dev/null && printStatus "Default inactive-lock after 30 days."
 
     aptq libpam-pwquality
-    for kv in "minlen 12" "minclass 4" "ucredit -1" "lcredit -1" "dcredit -1" "ocredit -1" "difok 3" "maxrepeat 3" "retry 3" "usercheck 1"; do
+    for kv in "minlen 14" "minclass 4" "ucredit -1" "lcredit -1" "dcredit -1" "ocredit -1" "difok 3" "maxrepeat 3" "retry 3" "usercheck 1"; do
         set_kv /etc/security/pwquality.conf "${kv%% *}" "${kv##* }"
     done
-    printStatus "pwquality: min 12 chars, upper+lower+digit+special, no >3 repeats."
+    printStatus "pwquality: min 14 chars (CIS), upper+lower+digit+special, no >3 repeats."
 
     # Lockout via pam_faillock (libpam-modules 1.4 on jammy ships it).
     # Done with pam-auth-update BEFORE any manual edits to common-* so it is not refused.
@@ -551,7 +653,7 @@ EOF
     # Must come AFTER pam-auth-update (which regenerates common-*): minlen=12 on pam_pwquality,
     # history 5, no nullok. Re-applied after updates in sec_updates.
     apply_pam_tweaks
-    printStatus "PAM: pam_pwquality minlen=12, password history 5, empty passwords (nullok) disabled."
+    printStatus "PAM: pam_pwquality minlen=14, password history 5, empty passwords (nullok) disabled."
 
     # NOTE: no "-I" (inactive lock) on existing accounts: image passwords are often older than 90+30 days
     # and an inactive lock would lock everyone out, including you.
@@ -577,7 +679,7 @@ sec_reset_passwords() {
     [[ "${targets[0]}" == skip ]] && { printStatus "Password reset skipped."; return 0; }
     [[ ${#targets[@]} -eq 0 ]] && targets=("${ALL_AUTH[@]}")
     while true; do
-        read -rsp "New password (12+ chars, mixed) for: ${targets[*]} (blank = skip): " NEWPW </dev/tty; echo
+        read -rsp "New password (14+ chars, mixed) for: ${targets[*]} (blank = skip): " NEWPW </dev/tty; echo
         [[ -z "$NEWPW" ]] && break
         read -rsp "Confirm password: " NEWPW2 </dev/tty; echo
         [[ "$NEWPW" == "$NEWPW2" ]] && break
@@ -714,6 +816,10 @@ net.ipv4.conf.all.log_martians = 1
 net.ipv4.conf.default.log_martians = 1
 net.ipv4.icmp_echo_ignore_broadcasts = 1
 net.ipv4.icmp_ignore_bogus_error_responses = 1
+kernel.unprivileged_bpf_disabled = 1
+net.core.bpf_jit_harden = 2
+dev.tty.ldisc_autoload = 0
+net.ipv4.tcp_rfc1337 = 1
 EOF
     if yesno "Disable IPv6?"; then
         printf 'net.ipv6.conf.all.disable_ipv6 = 1\nnet.ipv6.conf.default.disable_ipv6 = 1\n' >> /etc/sysctl.d/99-cyberpatriot.conf
@@ -797,6 +903,14 @@ sec_services() {
 
     # --- Apache ---
     if [[ $httpYN == yes ]]; then
+        # Another web server holding ports 80/443 stops Apache from starting
+        local w
+        for w in $(ss -tlnpH 2>/dev/null | awk '$4 ~ /:(80|443)$/' | grep -v '"apache2"' | sed -n 's/.*(("\([^"]*\)".*/\1/p' | sort -u); do
+            yesno "$w is holding the web ports and the README requires Apache. Stop and disable $w?" && drop_service "$w" "$w" ""
+        done
+        # CP18 Mint practice "Apache2 service has been installed and started"
+        ensure_running "Apache web server" apache2 apache2
+        protect_family '^(apache2|apache2-bin|apache2-data|apache2-utils|libapache2-mod-php.*|php[0-9.]*(-.*)?)$'
         ufw allow 80/tcp; ufw allow 443/tcp
         if [[ -d /etc/apache2/conf-available ]]; then
             cat > /etc/apache2/conf-available/cp-hardening.conf <<'EOF'
@@ -809,6 +923,15 @@ EOF
         fi
         # Directory listing, server-status/info pages and ~user sites are information leaks
         for m in autoindex status info userdir; do a2dismod -f "$m" >/dev/null 2>&1; done
+        # PHP (when Apache serves PHP): hide the version and turn off the riskiest features
+        local ini
+        for ini in /etc/php/*/apache2/php.ini /etc/php/*/fpm/php.ini /etc/php/*/cli/php.ini; do
+            [[ -f "$ini" ]] || continue
+            backup_file "$ini"
+            sed -i -E 's/^\s*;?\s*expose_php\s*=.*/expose_php = Off/; s/^\s*;?\s*allow_url_include\s*=.*/allow_url_include = Off/; s/^\s*;?\s*display_errors\s*=.*/display_errors = Off/' "$ini"
+            sed -i -E 's/^\s*;?\s*disable_functions\s*=.*$/disable_functions = exec,passthru,shell_exec,system,proc_open,popen,pcntl_exec/' "$ini"
+            printStatus "PHP hardened: $ini"
+        done
         chown -R root:root /etc/apache2 2>/dev/null; chmod -R go-w /etc/apache2 2>/dev/null
         systemctl restart apache2 2>/dev/null
         printStatus "Apache hardened (tokens off, autoindex/status/info/userdir disabled, /etc/apache2 root-owned)."
@@ -818,14 +941,34 @@ EOF
     fi
     # --- MySQL / MariaDB ---
     if [[ $dbYN == yes ]]; then
+        isInstalled mariadb-server || isInstalled mysql-server || isInstalled default-mysql-server || ensure_running "MySQL/MariaDB" mariadb-server mariadb
+        protect_family '^(mariadb-server.*|mariadb-client.*|mariadb-common|mysql-server.*|mysql-client.*|mysql-common|default-mysql-server|galera-4|libmariadb3)$'
         ufw allow from 127.0.0.1 to any port 3306 proto tcp >/dev/null 2>&1
-        if [[ -f /etc/mysql/mariadb.conf.d/50-server.cnf ]]; then
-            backup_file /etc/mysql/mariadb.conf.d/50-server.cnf
-            sed -i -E 's/^\s*#?\s*bind-address\s*=.*/bind-address = 127.0.0.1/' /etc/mysql/mariadb.conf.d/50-server.cnf
-            systemctl restart mariadb 2>/dev/null
-            printStatus "MariaDB bound to 127.0.0.1."
+        local mcnf dbunit=mariadb
+        systemctl list-unit-files mysql.service >/dev/null 2>&1 && ! systemctl list-unit-files mariadb.service >/dev/null 2>&1 && dbunit=mysql
+        for mcnf in /etc/mysql/mariadb.conf.d/50-server.cnf /etc/mysql/mysql.conf.d/mysqld.cnf; do
+            [[ -f "$mcnf" ]] || continue
+            backup_file "$mcnf"
+            sed -i -E 's/^\s*#?\s*bind-address\s*=.*/bind-address = 127.0.0.1/' "$mcnf"
+            grep -qE '^\s*local[-_]infile' "$mcnf" || sed -i '/^\[mysqld\]/a local-infile = 0' "$mcnf"
+            grep -qE '^\s*symbolic[-_]links' "$mcnf" || sed -i '/^\[mysqld\]/a symbolic-links = 0' "$mcnf"
+        done
+        systemctl enable --now "$dbunit" >/dev/null 2>&1; systemctl restart "$dbunit" >/dev/null 2>&1
+        printStatus "Database bound to 127.0.0.1, LOCAL INFILE and symbolic links off."
+        # What mysql_secure_installation does, minus the prompts: no anonymous users, no remote root, no test DB.
+        if command -v mysql >/dev/null 2>&1 && mysql -uroot -e 'SELECT 1' >/dev/null 2>&1; then
+            if yesno "Remove anonymous DB users, remote root logins and the 'test' database (what mysql_secure_installation does)?"; then
+                local drops
+                drops=$(mysql -uroot -N -e "SELECT CONCAT('DROP USER IF EXISTS ', QUOTE(User), '@', QUOTE(Host), ';') FROM mysql.user WHERE User='' OR (User='root' AND Host NOT IN ('localhost','127.0.0.1','::1'))" 2>/dev/null)
+                [[ -n "$drops" ]] && printf '%s\n' "$drops" | mysql -uroot 2>/dev/null
+                mysql -uroot -e "DROP DATABASE IF EXISTS test; DELETE FROM mysql.db WHERE Db='test' OR Db='test\\_%'; FLUSH PRIVILEGES;" 2>/dev/null
+                printStatus "DB: $(printf '%s\n' "$drops" | grep -c . ) anonymous/remote-root account(s) dropped, test database removed."
+            fi
+            mysql -uroot -N -e "SELECT CONCAT(User,'@',Host) FROM mysql.user" 2>/dev/null > "$LOG_DIR/db_users.log"
+            printWarning "DB accounts are listed in $LOG_DIR/db_users.log - drop any the README does not mention."
+        else
+            printWarning "Could not log in to the database as root via the socket - run mysql_secure_installation by hand."
         fi
-        printWarning "MANUAL: run mariadb-secure-installation (root password, remove anonymous users/test DB)."
     else
         ufw deny 3306/tcp
         drop_service "MariaDB/MySQL" "mariadb mysql" "mariadb-server mysql-server mysql-server-8.0"
@@ -846,19 +989,55 @@ EOF
             fi
         fi
         printWarning "Samba is kept: still give every Samba user their own smbpasswd and review the share list."
+        if [[ -f /etc/samba/smb.conf ]]; then
+            cp -a /etc/samba/smb.conf /tmp/smb.conf.pre2
+            grep -qiE '^[[:space:]]*server min protocol' /etc/samba/smb.conf || sed -i '/^\[global\]/a \   server min protocol = SMB2_10' /etc/samba/smb.conf
+            grep -qiE '^[[:space:]]*server signing' /etc/samba/smb.conf || sed -i '/^\[global\]/a \   server signing = mandatory' /etc/samba/smb.conf
+            grep -qiE '^[[:space:]]*(smb encrypt|server smb encrypt)' /etc/samba/smb.conf || sed -i '/^\[global\]/a \   smb encrypt = desired' /etc/samba/smb.conf
+            if ! command -v testparm >/dev/null 2>&1 || testparm -s >/dev/null 2>&1; then printStatus "Samba: SMB1 off, signing mandatory, encryption desired."
+            else cp -a /tmp/smb.conf.pre2 /etc/samba/smb.conf; printError "testparm rejected the protocol settings - restored."; fi
+        fi
+        ensure_running "Samba" samba smbd
+        protect_family '^(samba|samba-common.*|samba-libs|smbclient)$'
     else
         ufw deny 139/tcp; ufw deny 445/tcp; ufw deny 137/udp; ufw deny 138/udp
         drop_service "Samba" "smbd nmbd" "samba"
     fi
     # --- FTP (stopped AND purged if not needed) ---
     if [[ $ftpYN == yes ]]; then
+        ensure_running "FTP server" vsftpd vsftpd
+        protect_family '^vsftpd$'
         ufw allow ftp
-        if [[ -f /etc/vsftpd.conf ]] && yesno "Apply a secure vsftpd.conf (anonymous off, local users chrooted)?"; then
+        if [[ -f /etc/vsftpd.conf ]] && yesno "Apply a secure vsftpd.conf for FTP mode '$ftpMode'?"; then
             backup_file /etc/vsftpd.conf
-            set_eq /etc/vsftpd.conf anonymous_enable NO
-            set_eq /etc/vsftpd.conf local_enable YES
-            set_eq /etc/vsftpd.conf chroot_local_user YES
-            set_eq /etc/vsftpd.conf allow_writeable_chroot YES   # without this chrooted users cannot log in
+            case "$ftpMode" in
+                anon)   # anonymous download only (CP19 Mint Training 2: anonymous_enable=YES, local_enable=NO, anon_root=/var/ftp)
+                    local ar; ar=$(sed -n 's/^[[:space:]]*anon_root=//p' /etc/vsftpd.conf | tail -1)
+                    [[ -z "$ar" ]] && { [[ -d /var/ftp ]] && ar=/var/ftp || ar=/srv/ftp; }
+                    mkdir -p "$ar"
+                    set_eq /etc/vsftpd.conf anonymous_enable YES
+                    set_eq /etc/vsftpd.conf local_enable NO
+                    set_eq /etc/vsftpd.conf anon_root "$ar"
+                    set_eq /etc/vsftpd.conf write_enable NO
+                    set_eq /etc/vsftpd.conf anon_upload_enable NO
+                    set_eq /etc/vsftpd.conf anon_mkdir_write_enable NO
+                    set_eq /etc/vsftpd.conf anon_other_write_enable NO
+                    set_eq /etc/vsftpd.conf allow_anon_ssl YES ;;
+                both)
+                    set_eq /etc/vsftpd.conf anonymous_enable YES
+                    set_eq /etc/vsftpd.conf local_enable YES
+                    set_eq /etc/vsftpd.conf chroot_local_user YES
+                    set_eq /etc/vsftpd.conf allow_writeable_chroot YES
+                    set_eq /etc/vsftpd.conf anon_upload_enable NO
+                    set_eq /etc/vsftpd.conf anon_mkdir_write_enable NO
+                    set_eq /etc/vsftpd.conf anon_other_write_enable NO
+                    set_eq /etc/vsftpd.conf allow_anon_ssl YES ;;
+                *)
+                    set_eq /etc/vsftpd.conf anonymous_enable NO
+                    set_eq /etc/vsftpd.conf local_enable YES
+                    set_eq /etc/vsftpd.conf chroot_local_user YES
+                    set_eq /etc/vsftpd.conf allow_writeable_chroot YES ;;   # without this chrooted users cannot log in
+            esac
             set_eq /etc/vsftpd.conf xferlog_enable YES
             # FTPS (CP-18 R2 Mint "FTP users may log in with SSL"); uses the snakeoil cert Debian/Ubuntu ship
             if [[ -f /etc/ssl/certs/ssl-cert-snakeoil.pem ]] || { aptq ssl-cert && make-ssl-cert generate-default-snakeoil >/dev/null 2>&1; }; then
@@ -930,6 +1109,9 @@ EOF
         fi
     done
 
+    # Required services last: something stopped above (e.g. nginx) may have been blocking them
+    [[ $httpYN == yes ]] && { systemctl restart apache2 >/dev/null 2>&1; systemctl is-active --quiet apache2 && printStatus "Apache is running." || printError "Apache (README-required) is NOT running - check: systemctl status apache2"; }
+    [[ $dbYN == yes ]] && { systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql || printError "The database (README-required) is NOT running."; }
     ufw --force enable        # enabled LAST so SSH/service rules are already in place
     printStatus "UFW enabled: $(ufw status | head -1)"
     ss -tulpn > "$LOG_DIR/listening_ports_after.log"
@@ -1051,6 +1233,12 @@ sec_updates() {
     done
     apt-get autoremove -y; apt-get autoclean -y
     apt list --upgradable 2>/dev/null > "$LOG_DIR/still_upgradable.log"
+    # Snap packages (Firefox/Thunderbird are snaps on Ubuntu 22.04+) are never touched by apt
+    if command -v snap >/dev/null 2>&1; then
+        printStatus "Refreshing snap packages (Firefox, Thunderbird, ...)"
+        timeout 900 snap refresh 2>&1 | tail -5
+        snap list 2>/dev/null > "$LOG_DIR/snaps.log"
+    fi
 
     printSection "AUTOMATIC UPDATES"
     aptq unattended-upgrades apt-listchanges
@@ -1359,6 +1547,10 @@ sec_backdoor_report() {
      echo; echo "### ENABLED SERVICES";  systemctl list-unit-files --state=enabled --no-pager
      echo; echo "### NON-STANDARD SUID"
      find / -xdev -type f -perm -4000 2>/dev/null | grep -vE '/(sudo|passwd|su|ping|mount|umount|fusermount3?|chsh|chfn|gpasswd|newgrp|pkexec|ssh-keysign|dbus-daemon-launch-helper|chrome-sandbox)$'
+     echo; echo "### PACKAGE FILES THAT DO NOT MATCH THEIR PACKAGE (dpkg --verify, config files left out)"
+     dpkg --verify 2>/dev/null | awk '$2 != "c"'
+     echo; echo "### /etc/ld.so.preload (should not exist)"; cat /etc/ld.so.preload 2>&1
+     echo; echo "### SYSTEMD TIMERS"; systemctl list-timers --all --no-pager 2>&1
     } >> "$R" 2>&1
     printStatus "Backdoor report: $R"
 }
@@ -1497,6 +1689,39 @@ sec_backdoor_fix() {
     done
     systemctl daemon-reload
 
+    # 8b. Trojaned package files (a replaced sudo/passwd/PAM module): reinstall the owning package
+    local vbad vpkgs=() vf vp
+    vbad=$(dpkg --verify 2>/dev/null | awk '$2 != "c" && $1 ~ /5/ {print $NF}')
+    if [[ -n "$vbad" ]]; then
+        printWarning "Package files whose contents were changed (possible trojans):"; printf '    %s\n' $vbad
+        for vf in $vbad; do vp=$(pkgOf "$vf"); [[ -n "$vp" ]] && ! inArray "$vp" "${vpkgs[@]}" && vpkgs+=("$vp"); done
+        if [[ ${#vpkgs[@]} -gt 0 ]] && yesno "Reinstall these packages to restore the original files: ${vpkgs[*]}?"; then
+            aptUpdateOnce
+            apt-get install -y --reinstall -o Dpkg::Options::="--force-confold" "${vpkgs[@]}" >/dev/null 2>&1 \
+                && { printStatus "Reinstalled: ${vpkgs[*]}"; echo "REINSTALLED ${vpkgs[*]}" >> "$QLOG"; } || printError "Reinstall failed - check apt."
+        fi
+    fi
+    # 8c. /etc/ld.so.preload loads a library into EVERY program: a classic userland rootkit
+    if [[ -s /etc/ld.so.preload ]]; then
+        printWarning "/etc/ld.so.preload exists:"; cat /etc/ld.so.preload
+        if yesno "Quarantine /etc/ld.so.preload and the non-package libraries it lists?"; then
+            while IFS= read -r vf; do [[ -f "$vf" ]] && ! pkgOwned "$vf" && quarantine "$vf"; done < <(tr ' :' '\n\n' < /etc/ld.so.preload | grep '^/')
+            quarantine /etc/ld.so.preload
+        fi
+    fi
+    # 8d. systemd timers that no package installed (cron's replacement; backdoors hide here too)
+    while IFS= read -r f; do
+        pkgOwned "$f" && continue
+        u=$(basename "$f"); [[ "$u" == *ccs* ]] && continue
+        printWarning "Timer not installed by any package: $f -> $(grep -h '^Unit=' "$f" 2>/dev/null)"
+        if yesno "Disable and quarantine $u (and the service it starts)?"; then
+            local svc; svc=$(sed -n 's/^Unit=//p' "$f"); [[ -z "$svc" ]] && svc="${u%.timer}.service"
+            systemctl disable --now "$u" >/dev/null 2>&1; quarantine "$f"
+            for vf in /etc/systemd/system/"$svc" /lib/systemd/system/"$svc"; do [[ -f "$vf" ]] && ! pkgOwned "$vf" && { systemctl disable --now "$svc" >/dev/null 2>&1; quarantine "$vf"; }; done
+        fi
+    done < <(find /etc/systemd/system /home/*/.config/systemd/user /root/.config/systemd/user -name '*.timer' -type f 2>/dev/null)
+    systemctl daemon-reload
+
     # 8. SUID/SGID privilege-escalation tricks
     local SUID_BAD='^(bash|dash|sh|find|vim|vim\.basic|vi|nano|nmap|python[0-9.]*|perl|ruby|awk|gawk|mawk|less|more|cp|mv|env|nice|tar|zip|unzip|php|node|wget|curl|tee|dd|base64|xxd)$'
     while IFS= read -r f; do
@@ -1548,7 +1773,7 @@ sec_verify() {
     chk "Password history (remember=5)"      "grep -q 'remember=5' /etc/pam.d/common-password"
     chk "Account lockout (pam_faillock)"     "grep -q pam_faillock /etc/pam.d/common-auth"
     chk "No nullok in common-auth"           "! grep -q nullok /etc/pam.d/common-auth"
-    chk "pwquality minlen >= 12"             "grep -qE '^minlen *= *1[2-9]' /etc/security/pwquality.conf"
+    chk "pwquality minlen >= 14"             "grep -qE '^minlen *= *1[4-9]' /etc/security/pwquality.conf"
     chk "PASS_MAX_DAYS 90"                   "grep -qE '^PASS_MAX_DAYS\s+90' /etc/login.defs"
     chk "ASLR enabled"                       "[[ \$(sysctl -n kernel.randomize_va_space) == 2 ]]"
     chk "IP forwarding off"                  "[[ \$(sysctl -n net.ipv4.ip_forward) == 0 ]]"
@@ -1563,7 +1788,7 @@ sec_verify() {
     chk "No guest login (lightdm)"           "[[ ! -d /etc/lightdm ]] || grep -rq 'allow-guest=false' /etc/lightdm"
     chk "No GDM autologin"                   "! grep -qE '^AutomaticLoginEnable *= *[Tt]rue' /etc/gdm3/daemon.conf"
     chk "PASS_MIN_DAYS 7"                    "grep -qE '^PASS_MIN_DAYS[[:space:]]+7\$' /etc/login.defs"
-    chk "minlen=12 on pam_pwquality line"    "grep -qE 'pam_pwquality\.so.*minlen=12' /etc/pam.d/common-password"
+    chk "minlen=14 on pam_pwquality line"    "grep -qE 'pam_pwquality\.so.*minlen=14' /etc/pam.d/common-password"
     chk "faillock reset (authsucc) present"  "grep -q 'pam_faillock.so authsucc' /etc/pam.d/common-auth"
     chk "sysctl.conf: tcp_syncookies=1"      "grep -qE '^net\.ipv4\.tcp_syncookies=1\$' /etc/sysctl.conf"
     chk "sysctl.conf: ip_forward=0"          "grep -qE '^net\.ipv4\.ip_forward=0\$' /etc/sysctl.conf"
@@ -1573,7 +1798,21 @@ sec_verify() {
     chk "/dev/shm mounted noexec"            "findmnt -no OPTIONS /dev/shm | grep -q noexec"
     chk "Time sync running"                  "systemctl is-active --quiet systemd-timesyncd || systemctl is-active --quiet chrony"
     chk "No .rhosts/.netrc in homes"         "[[ -z \$(find /home /root -maxdepth 2 \( -name .rhosts -o -name .netrc \) 2>/dev/null) ]]"
+    chk "Firefox policy file present"         "[[ -s /etc/firefox/policies/policies.json ]]"
+    chk "No /etc/ld.so.preload"               "[[ ! -s /etc/ld.so.preload ]]"
+    chk "No modified package binaries"        "[[ -z \$(dpkg --verify 2>/dev/null | awk '\$2 != \"c\" && \$1 ~ /5/') ]]"
+    chk "TIME-WAIT assassination protection"  "[[ \$(sysctl -n net.ipv4.tcp_rfc1337) == 1 ]]"
+    if [[ $ftpYN == yes && -f /etc/vsftpd.conf ]]; then
+        case "$ftpMode" in
+            anon) chk "FTP anonymous-only (README)"      "grep -qx 'anonymous_enable=YES' /etc/vsftpd.conf && grep -qx 'local_enable=NO' /etc/vsftpd.conf" ;;
+            both) chk "FTP anonymous + local (README)"   "grep -qx 'anonymous_enable=YES' /etc/vsftpd.conf && grep -qx 'local_enable=YES' /etc/vsftpd.conf" ;;
+            *)    chk "FTP local users only (README)"    "grep -qx 'anonymous_enable=NO' /etc/vsftpd.conf && grep -qx 'local_enable=YES' /etc/vsftpd.conf" ;;
+        esac
+        chk "vsftpd running (README requires it)" "systemctl is-active --quiet vsftpd"
+    fi
     chk "Daily package-list update"          "grep -q 'Update-Package-Lists \"1\"' /etc/apt/apt.conf.d/20auto-upgrades"
+    [[ $httpYN == yes ]] && chk "Apache running (README requires it)" "systemctl is-active --quiet apache2"
+    [[ $dbYN == yes ]]   && chk "Database running (README requires it)" "systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql"
     chk "Apache2 disabled/removed (or kept)" "[[ '$httpYN' == yes ]] || { ! systemctl is-active --quiet apache2 && ! systemctl is-enabled --quiet apache2; }"
     chk "vsftpd disabled/removed (or kept)"  "[[ '$ftpYN' == yes ]] || { ! systemctl is-active --quiet vsftpd && ! systemctl is-enabled --quiet vsftpd; }"
     chk "No netcat/socat line in any crontab" "! grep -rEqs \"\$NC_CRON_RE\" /var/spool/cron/crontabs /etc/cron.d /etc/crontab"
@@ -1749,6 +1988,7 @@ run_all() {
     sec_misc
     sec_audit
     sec_cis
+    sec_browsers
     sec_gnome
     sec_backdoor_fix         # before software purge so the owning package of a backdoor binary can still be found
     sec_prohibited_software
@@ -1800,6 +2040,7 @@ while true; do
    9) Prohibited software              19) Scoring verification
   10) Prohibited files / media         20) Forensics helper (read-only)
   21) Inventory logs (read-only)       22) CIS benchmark extras
+  23) Browser security policies
   A) Run everything in recommended order
   Q) Quit
 MENU
@@ -1812,7 +2053,7 @@ MENU
         13) sec_audit ;;             14) sec_sudo_pam ;;          15) sec_gnome ;;
         16) sec_backdoor_report ;;   17) sec_backdoor_fix ;;      18) sec_ensure_ssh ;;
         19) sec_verify ;;            20) sec_forensics ;;         21) sec_inventory ;;
-        22) sec_cis ;;
+        22) sec_cis ;;               23) sec_browsers ;;
         a) run_all ;;
         q) break ;;
         *) echo "Unknown choice." ;;

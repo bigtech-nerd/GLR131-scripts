@@ -7,6 +7,7 @@ answer keys and extended with CIS Level 1 benchmark items.
 |---|---|---|
 | [`linux/cp_debian12_harden.sh`](linux/cp_debian12_harden.sh) | Debian 12 (bookworm) | `sudo bash cp_debian12_harden.sh` |
 | [`linux/cp_mint21_harden.sh`](linux/cp_mint21_harden.sh) | Linux Mint 21 (Ubuntu 22.04 base) | `sudo bash cp_mint21_harden.sh` |
+| [`linux/cp_ubuntu_harden.sh`](linux/cp_ubuntu_harden.sh) | Ubuntu 22.04 / 24.04 | `sudo bash cp_ubuntu_harden.sh` |
 | [`windows/CyberPatriot_Server2022.ps1`](windows/CyberPatriot_Server2022.ps1) | Windows Server 2022 | Administrator PowerShell (see below) |
 | [`windows/CyberPatriot_Windows11.ps1`](windows/CyberPatriot_Windows11.ps1) | Windows 11 (also Windows 10) | Administrator PowerShell (see below) |
 
@@ -14,20 +15,38 @@ answer keys and extended with CIS Level 1 benchmark items.
 
 1. **Read the README on the image and answer every forensics question first.** Removing a backdoor, program or
    file can destroy the answer.
-2. Note the authorized users and administrators, required groups, services (SSH, RDP, FTP...), shares and software.
+2. Note the authorized users and administrators, required groups, services (SSH, RDP, FTP, Apache, MySQL...),
+   shares and **required software** (the scripts install missing required packages, e.g. X2Go).
 3. Take a VM snapshot if you can.
 
 Nothing is hardcoded to one practice image: each script asks for the README's users, admins and required services.
 Every destructive step asks first, and suspicious files are **quarantined** (moved), not deleted.
 
-## Linux (Debian 12 / Mint 21)
+## Linux (Debian 12 / Mint 21 / Ubuntu)
 
 ```bash
-sudo bash cp_debian12_harden.sh     # or cp_mint21_harden.sh
+sudo bash cp_debian12_harden.sh     # or cp_mint21_harden.sh / cp_ubuntu_harden.sh
 ```
 
-Pick menu items one at a time, or `A` to run everything in the recommended order. Option `20` is a read-only
-forensics helper (base64/ROT13/hex decoding, media file locations, listening ports). Option `22` applies the CIS extras.
+Pick menu items one at a time, or `A` to run everything in the recommended order. Useful menu options:
+
+* `20` read-only forensics helper (base64/ROT13/hex decoding, media file locations, listening ports)
+* `22` CIS Level 1 extras
+* `23` browser security policies (Firefox / Chromium / Chrome)
+
+Services the README requires are **installed if missing, started, protected from removal and hardened**:
+
+* Apache: version hidden, PHP hardened
+* MySQL/MariaDB: no anonymous users, no remote root, no test database, localhost only
+* Samba: SMB1 off, signing mandatory
+* vsftpd: SSL on, and set to the README's mode: local users, anonymous-only (CP19 Mint Training 2: "FTP users must
+  logon as anonymous") or both
+
+If removing a prohibited package would also uninstall something else, the script lists it and asks first. For example,
+purging `socat` on Ubuntu also removes `mariadb-server`, and a database the README requires is never removed.
+
+Backdoor checks include trojaned package files (`dpkg --verify`, then reinstall), `/etc/ld.so.preload`, rogue systemd
+timers and services, netcat/python listeners, cron jobs, SUID shells and hidden UID-0 accounts.
 Backups and logs go to `~/Desktop/backups` and `~/Desktop/logs` of the user who ran `sudo`.
 
 If the script came through Windows and you see `$'\r': command not found`, fix the line endings with:
@@ -45,19 +64,29 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 & "C:\CyberPatriot_Server2022.ps1"     # or C:\CyberPatriot_Windows11.ps1
 ```
 
-Both have the same menu. Option `15` is a read-only forensics helper, and option `17` applies the CIS Level 1 extras (Server 2022 profile, or
-Windows 11 Enterprise profile).
+Both have the same menu. Useful menu options:
+
+* `13` Windows Update: searches, downloads and **installs** missing updates
+* `15` read-only forensics helper
+* `17` CIS Level 1 extras (Server 2022 profile, or Windows 11 Enterprise profile)
+* `18` browser security policies (Firefox / Chrome / Edge)
+* `19` extra malware checks: replaced `sethc.exe`/`utilman.exe`, hosts file, WMI persistence, inbound firewall rules
+  for odd programs, and a Defender quick scan
+
+Both scripts find accounts with a **blank password**. Each account is probed at most once per 30 minutes, and never the
+signed-in user, so re-running can't trip the lockout threshold. Exploit scripts like `shellshock-exploit.py` are found by
+name, and every other script in user folders is listed in `C:\CP_Logs\scripts_to_review.txt` to open by hand.
 
 Windows 11 differences: Remote Desktop is turned **off** unless you say the README requires it (most Win11 keys score
-"Remote desktop sharing is turned off"). Accounts with a **blank password** are found and fixed. Each account is probed at most
-once per 30 minutes, and never the signed-in user, so re-running can't trip the lockout threshold. Exploit scripts like
-`shellshock-exploit.py` are found by name, and every other script in user folders is listed in
-`C:\CP_Logs\scripts_to_review.txt` to open by hand. Apps are updated in place with `winget`. Logs go to `C:\CP_Logs`, and
-quarantined files to `C:\CP_Quarantine`. Reboot afterwards: LSA protection and the SMB1 client change apply after a restart.
+"Remote desktop sharing is turned off"). Apps are updated in place with `winget`.
+
+Logs go to `C:\CP_Logs`, and quarantined files to `C:\CP_Quarantine`. Reboot afterwards: Windows updates, LSA protection
+and the SMB1 client change apply after a restart.
 
 ## Values worth knowing
 
-* Minimum password length: 12 on Linux (matches the answer keys) and 14 on Windows (CIS).
+* Minimum password length is **14** everywhere (CIS; the answer keys need 12 or more). A password that works with every script:
+  14+ characters with upper, lower, digit and symbol, no dictionary words, no runs like `abcd`/`1234`, nothing repeated 4 times.
 * Lockout threshold on Windows is **5**. CIS wants 5 or fewer, and CyberPatriot penalizes anything below 5.
 * SSH (Linux) and Remote Desktop (Server 2022) are **kept by default**, because removing a required one is a penalty.
   On Windows 11, Remote Desktop defaults to off.
@@ -65,12 +94,15 @@ quarantined files to `C:\CP_Quarantine`. Reboot afterwards: LSA protection and t
 
 ## Testing
 
-* **Linux:** both scripts were run end-to-end in Debian 12 and Ubuntu 22.04 containers with systemd, with the
-  answer-key vulnerabilities planted. They pass 65/65 independent checks, and pass again on a second run (safe to re-run).
-  auditd and AppArmor can't run inside containers, and Mint's `mintupdate-automation` only exists on real Mint, so check
-  those on a real VM.
+* **Linux:** all three scripts were run end-to-end in Debian 12, Mint-like and Ubuntu 22.04 containers with systemd,
+  with the answer-key vulnerabilities planted. The planted items included unauthorized and hidden UID-0 users, netcat and
+  Python backdoors, a trojaned package binary, `ld.so.preload`, a rogue timer, media files, and weak MySQL accounts.
+  The Debian and Mint scripts also pass their checks on a second run, so they're safe to re-run.
+  auditd and AppArmor can't run inside containers, snap doesn't run in them either, and Mint's `mintupdate-automation`
+  only exists on real Mint, so check those on a real VM.
 * **Windows (both scripts):** every section was run in a sandbox that redirects registry writes and records system changes, while
-  keeping each real cmdlet's parameter checks. It produced zero errors, and PSScriptAnalyzer reports no findings.
+  keeping each real cmdlet's parameter checks. Windows Update was tested against a fake update service, and WMI
+  persistence and the hosts file against planted examples. It produced zero errors, and PSScriptAnalyzer reports no findings.
   Neither has been run on a real Windows Server 2022 or Windows 11 machine yet, so try each on a training VM first.
 
 Use these only on CyberPatriot images or other systems you are authorized to administer.

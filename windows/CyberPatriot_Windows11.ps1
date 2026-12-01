@@ -40,6 +40,10 @@
     CIS Windows 11 Enterprise L1 (menu 17): user rights, security options, firewall logging,
            LLMNR/WDigest/SMB1 client off, LSA protection, AlwaysInstallElevated off, event log sizes,
            Defender ASR rules, consumer features/Game DVR/Cortana off
+    v3: installs missing Windows updates (Windows Update Agent), browser policies for Firefox/Chrome/Edge (menu 18),
+        extra malware checks (menu 19: replaced sethc/utilman, hosts file, WMI persistence, inbound firewall rules,
+        Defender quick scan), PowerShell 2.0 removed, built-in Administrator disabled (asks), blank-password and
+        exploit-script checks on both Windows scripts, hidden MSI sub-components no longer listed one by one.
 #>
 
 $ErrorActionPreference = 'Continue'
@@ -235,6 +239,12 @@ function Invoke-Users {
     foreach ($g in 'Guest', 'DefaultAccount') {
         $u = Get-LocalUser -Name $g -ErrorAction SilentlyContinue
         if ($u -and $u.Enabled) { Disable-LocalUser -Name $g; Ok "Disabled $g" }
+    }
+
+    # Built-in Administrator account disabled (CIS 2.3.1.1) - only when you are signed in as a different admin
+    $ba = Get-LocalUser -ErrorAction SilentlyContinue | Where-Object { $_.SID -like 'S-1-5-*-500' }
+    if ($ba -and $ba.Enabled -and $ba.Name -ne $Me) {
+        if (Ask "Disable the built-in '$($ba.Name)' account (CIS)? You are signed in as $Me, who stays an admin") { Disable-LocalUser -Name $ba.Name; Ok "Disabled built-in $($ba.Name)" }
     }
 
     # Create missing authorized users
@@ -651,7 +661,8 @@ function Invoke-Updates {
     Set-Service wuauserv -StartupType Manual -ErrorAction SilentlyContinue; Start-Service wuauserv -ErrorAction SilentlyContinue
     Set-Service UsoSvc -StartupType Automatic -ErrorAction SilentlyContinue; Start-Service UsoSvc -ErrorAction SilentlyContinue
     UsoClient StartInteractiveScan 2>$null
-    Ok 'Automatic updates on; scan started. Finish in Settings > Windows Update (install everything, reboot).'
+    Ok 'Automatic updates on.'
+    Install-WindowsUpdates
     Start-Process 'ms-settings:windowsupdate' -ErrorAction SilentlyContinue
 
     Step 'APPLICATION VERSIONS (update the ones the README/key care about)'
@@ -672,6 +683,178 @@ function Invoke-Updates {
         }
         if (Ask 'Also run "winget upgrade --all"?') { winget upgrade --all --silent --accept-source-agreements --accept-package-agreements }
     } else { Warn 'winget not found - update apps from their own Help/About menus.' }
+}
+
+$HostsPath = "$env:windir\System32\drivers\etc\hosts"
+
+# "The majority of Windows updates are installed": search, download and install through the Windows Update Agent
+# (the same engine Settings uses), so it works on Server 2022 and Windows 11 without extra modules.
+function Install-WindowsUpdates {
+    try { $sess = New-Object -ComObject Microsoft.Update.Session -ErrorAction Stop } catch { Warn "Windows Update Agent not available: $($_.Exception.Message)"; return }
+    Write-Host 'Searching for missing updates (this can take several minutes)...' -ForegroundColor Yellow
+    try { $res = $sess.CreateUpdateSearcher().Search("IsInstalled=0 and IsHidden=0 and Type='Software'") }
+    catch { Warn "Update search failed (no network or WSUS policy?): $($_.Exception.Message)"; return }
+    if ($res.Updates.Count -eq 0) { Ok 'No missing Windows updates.'; return }
+    foreach ($u in $res.Updates) { Write-Host "  $($u.Title)" }
+    if (-not (Ask "Download and install these $($res.Updates.Count) update(s) now? (accepts Microsoft's update license terms; may need a reboot)")) { return }
+    $coll = New-Object -ComObject Microsoft.Update.UpdateColl
+    foreach ($u in $res.Updates) { if (-not $u.EulaAccepted) { $u.AcceptEula() }; [void]$coll.Add($u) }
+    try {
+        $dl = $sess.CreateUpdateDownloader(); $dl.Updates = $coll; Write-Host 'Downloading...'; [void]$dl.Download()
+        $in = $sess.CreateUpdateInstaller();  $in.Updates = $coll; Write-Host 'Installing...';  $r = $in.Install()
+        $codes = @{ 2 = 'succeeded'; 3 = 'succeeded with errors'; 4 = 'failed'; 5 = 'aborted' }
+        Ok "Windows Update: $($codes[[int]$r.ResultCode]) (code $($r.ResultCode)). Reboot required: $($r.RebootRequired)"
+        if ($r.RebootRequired) { Warn 'Reboot when convenient, then run Windows Update again: some updates only appear after the first batch.' }
+    } catch { Err "Windows Update install failed: $($_.Exception.Message)" }
+}
+
+# Browser security settings are scored as "Application Security": pop-ups, Safe Browsing / SmartScreen,
+# dangerous downloads, saved passwords. Enterprise policies enforce them for every user.
+function Invoke-Browsers {
+    Step 'BROWSER SECURITY POLICIES (Firefox / Chrome / Edge)'
+    foreach ($b in @(@('HKLM:\SOFTWARE\Policies\Google\Chrome', 'Chrome'), @('HKLM:\SOFTWARE\Policies\Microsoft\Edge', 'Edge'))) {
+        $k = $b[0]
+        Set-Reg $k 'SafeBrowsingProtectionLevel' 1
+        Set-Reg $k 'DefaultPopupsSetting' 2
+        Set-Reg $k 'DownloadRestrictions' 1
+        Set-Reg $k 'PasswordManagerEnabled' 0
+        Set-Reg $k 'PasswordLeakDetectionEnabled' 1
+        Set-Reg $k 'MetricsReportingEnabled' 0
+        Set-Reg $k 'SafeBrowsingExtendedReportingEnabled' 0
+        Ok "$($b[1]): Safe Browsing on, pop-ups blocked, dangerous downloads blocked, no saved passwords."
+    }
+    Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'SmartScreenEnabled' 1
+    Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'PreventSmartScreenPromptOverride' 1
+    # Firefox reads policies.json from its install folder (registry policies would make it ignore this file)
+    $ff = @'
+{
+  "policies": {
+    "DisableTelemetry": true,
+    "DisableFirefoxStudies": true,
+    "PopupBlocking": { "Default": true, "Locked": true },
+    "EnableTrackingProtection": { "Value": true, "Locked": true, "Cryptomining": true, "Fingerprinting": true },
+    "HttpsOnlyMode": "enabled",
+    "OfferToSaveLogins": false,
+    "PasswordManagerEnabled": false,
+    "DisablePasswordReveal": true,
+    "AppAutoUpdate": true,
+    "Preferences": {
+      "browser.safebrowsing.malware.enabled": { "Value": true, "Status": "locked" },
+      "browser.safebrowsing.phishing.enabled": { "Value": true, "Status": "locked" },
+      "browser.safebrowsing.downloads.enabled": { "Value": true, "Status": "locked" },
+      "xpinstall.whitelist.required": { "Value": true, "Status": "locked" },
+      "dom.disable_open_during_load": { "Value": true, "Status": "locked" },
+      "signon.rememberSignons": { "Value": false, "Status": "locked" }
+    }
+  }
+}
+'@
+    $found = $false
+    foreach ($dir in "$env:ProgramFiles\Mozilla Firefox", "${env:ProgramFiles(x86)}\Mozilla Firefox") {
+        if (-not (Test-Path (Join-Path $dir 'firefox.exe'))) { continue }
+        $dist = Join-Path $dir 'distribution'
+        New-Item -ItemType Directory -Force -Path $dist | Out-Null
+        Set-Content -Path (Join-Path $dist 'policies.json') -Value $ff -Encoding ASCII
+        Ok "Firefox ($dir): pop-ups blocked, Safe Browsing on, add-on install warning, no saved passwords (locked)."
+        $found = $true
+    }
+    if (-not $found) { Warn 'Firefox not found in Program Files - skipped (fine if it is not installed).' }
+    Warn 'Restart open browsers so they load the policies (chrome://policy, edge://policy, about:policies to confirm).'
+}
+
+# Extra malware checks that the listener hunt cannot see
+function Invoke-MalwareExtras {
+    Step 'EXTRA MALWARE CHECKS (accessibility binaries, hosts file, WMI, firewall rules, Defender scan)'
+
+    # 1. Accessibility binaries replaced by cmd.exe/powershell.exe: the copy is still Microsoft-signed, so look at the
+    #    file's internal OriginalFilename. (Genuine files have their own internal names - utilman2.exe, SR.exe,
+    #    ScreenMagnifier.exe - so only a SHELL/TOOL name, or a broken signature, counts as replaced.)
+    foreach ($b in 'sethc.exe', 'utilman.exe', 'osk.exe', 'narrator.exe', 'magnify.exe', 'displayswitch.exe', 'atbroker.exe') {
+        $p = Join-Path "$env:windir\System32" $b
+        if (-not (Test-Path $p)) { continue }
+        $sig  = Get-AuthenticodeSignature -FilePath $p -ErrorAction SilentlyContinue
+        $orig = (Get-Item $p -ErrorAction SilentlyContinue).VersionInfo.OriginalFilename
+        $bad = ($sig.Status -ne 'Valid') -or ($orig -match '(?i)^(cmd|powershell|pwsh|explorer|taskmgr|regedit|mmc|conhost|wscript|cscript|mshta|rundll32)\.exe')
+        if ($bad) {
+            Err "$p looks REPLACED (signature=$($sig.Status), real name=$orig) - a sticky-keys style backdoor."
+            if (Ask "Restore the original $b with System File Checker?") { sfc /scanfile=$p | Out-Null; Ok "sfc /scanfile=$p run - re-check after it finishes." }
+        }
+    }
+
+    # 2. hosts file: anything beyond comments and localhost silently redirects sites
+    if (Test-Path $HostsPath) {
+        $odd = Get-Content $HostsPath | Where-Object { $_ -notmatch '^\s*(#|$)' -and $_ -notmatch '^\s*(127\.0\.0\.1|::1)\s+localhost\s*$' }
+        if ($odd) {
+            Warn 'Unusual hosts file entries (possible redirects):'; $odd | ForEach-Object { "    $_" }
+            if (Ask 'Reset the hosts file to the Windows default (original backed up to C:\CP_Logs)?') {
+                Copy-Item $HostsPath (Join-Path $LogDir "hosts.$Stamp.bak") -Force
+                (Get-Item $HostsPath).IsReadOnly = $false
+                Set-Content -Path $HostsPath -Encoding ASCII -Value @('# Copyright (c) 1993-2009 Microsoft Corp.', '#', '# localhost name resolution is handled within DNS itself.', '#	127.0.0.1       localhost', '#	::1             localhost')
+                ipconfig /flushdns | Out-Null
+                Ok 'hosts file reset and DNS cache flushed.'
+            }
+        } else { Ok 'hosts file is clean.' }
+    }
+
+    # 3. WMI event subscriptions that run a command or script when something happens (fileless persistence)
+    $cons = @()
+    foreach ($cls in 'CommandLineEventConsumer', 'ActiveScriptEventConsumer') {
+        $cons += @(Get-CimInstance -Namespace root\subscription -ClassName $cls -ErrorAction SilentlyContinue)
+    }
+    foreach ($c in $cons) {
+        $what = if ($c.CommandLineTemplate) { $c.CommandLineTemplate } else { "$($c.ScriptingEngine): $($c.ScriptText)" }
+        Err "WMI persistence: $($c.CimClass.CimClassName) '$($c.Name)' runs: $what"
+        if (Ask "Remove WMI subscription '$($c.Name)' (consumer + its bindings)?") {
+            try {
+                Get-CimInstance -Namespace root\subscription -ClassName __FilterToConsumerBinding -ErrorAction SilentlyContinue |
+                    Where-Object { "$($_.Consumer)" -like "*$($c.Name)*" } | ForEach-Object { Remove-CimInstance -InputObject $_ -ErrorAction Stop }
+                Remove-CimInstance -InputObject $c -ErrorAction Stop
+                Ok "Removed WMI consumer $($c.Name)"
+            } catch { Err "Could not remove WMI consumer $($c.Name): $($_.Exception.Message) - remove it with Autoruns (WMI tab)." }
+        }
+    }
+    if (-not $cons) { Ok 'No command/script WMI event consumers.' }
+
+    # 4. Inbound firewall rules that let a program in an odd place listen (e.g. nc.exe in a user folder)
+    #    (apps like Zoom/Teams legitimately live in AppData too - only disable what the README does not need)
+    $rules = @{}
+    Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow -ErrorAction SilentlyContinue | ForEach-Object { $rules[$_.InstanceID] = $_ }
+    $byProg = @{}
+    foreach ($af in Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue) {
+        if (-not $rules.ContainsKey($af.InstanceID)) { continue }
+        $prog = [Environment]::ExpandEnvironmentVariables("$($af.Program)")
+        if (-not $prog -or $prog -in 'Any', 'System') { continue }
+        $leaf = Split-Path $prog -Leaf
+        $oddPath = $prog -notmatch '(?i)^C:\\(Windows|Program Files|Program Files \(x86\))\\'
+        if ($oddPath -or $leaf -match '(?i)^(nc|nc64|ncat|netcat|socat|bd|tini)\.exe$') {
+            if (-not $byProg.ContainsKey($prog)) { $byProg[$prog] = @() }
+            $byProg[$prog] += $rules[$af.InstanceID]
+        }
+    }
+    # one question per program (Windows usually makes a TCP and a UDP rule for each)
+    foreach ($prog in $byProg.Keys) {
+        $rs = $byProg[$prog]
+        Warn "Inbound ALLOW rule(s) '$(($rs.DisplayName | Select-Object -Unique) -join "', '")' let this program accept connections: $prog"
+        if (Ask "Disable these $($rs.Count) rule(s)? (no if the README needs this program)") {
+            foreach ($r in $rs) { try { Disable-NetFirewallRule -Name $r.Name -ErrorAction Stop } catch { Err "Could not disable '$($r.DisplayName)': $($_.Exception.Message)" } }
+            Ok "Disabled $($rs.Count) inbound rule(s) for $prog"
+        }
+    }
+
+    # 5. Defender quick scan (catches the easy malware the checks above miss)
+    if ((Get-Command Start-MpScan -ErrorAction SilentlyContinue) -and (Ask 'Run a Microsoft Defender quick scan now (a few minutes)?')) {
+        try {
+            Update-MpSignature -ErrorAction SilentlyContinue
+            $scanStart = Get-Date
+            Start-MpScan -ScanType QuickScan -ErrorAction Stop
+            # only what THIS scan found (the detection history also holds old, already-handled items)
+            $t = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $_.InitialDetectionTime -ge $scanStart } | Select-Object -First 15)
+            if ($t) {
+                $t | ForEach-Object { Err "Defender: $($_.ThreatID) $($_.Resources -join '; ')" }
+                if (Ask 'Let Defender remove all active threats it found?') { Remove-MpThreat -ErrorAction SilentlyContinue; Ok 'Defender threat removal run.' }
+            } else { Ok 'Defender quick scan found nothing.' }
+        } catch { Warn "Defender scan failed: $($_.Exception.Message)" }
+    }
 }
 
 $ProhibitedRx = '(?i)wireshark|npcap|winpcap|ccleaner|bittorrent|utorrent|qbittorrent|vuze|frostwire|limewire|tightvnc|realvnc|ultravnc|tigervnc|' +
@@ -712,7 +895,7 @@ function Invoke-Software {
         }
     }
     # Windows optional features that are servers in disguise
-    foreach ($f in 'TelnetClient', 'TFTP', 'SimpleTCP', 'SMB1Protocol') {
+    foreach ($f in 'TelnetClient', 'TFTP', 'SimpleTCP', 'SMB1Protocol', 'MicrosoftWindowsPowerShellV2Root', 'MicrosoftWindowsPowerShellV2') {
         $st = Get-WindowsOptionalFeature -Online -FeatureName $f -ErrorAction SilentlyContinue
         if ($st -and $st.State -eq 'Enabled') { Disable-WindowsOptionalFeature -Online -FeatureName $f -NoRestart | Out-Null; Ok "Disabled feature $f" }
     }
@@ -1145,6 +1328,10 @@ function Invoke-Verify {
     Chk 'No stored autologon password'    { -not (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon').DefaultPassword }
     Chk 'Firewall inbound default Block'  { -not (Get-NetFirewallProfile | Where-Object { $_.DefaultInboundAction -ne 'Block' }) }
     Chk 'No user holds Take Ownership'    { (Get-InfValue $L 'Privilege Rights' 'SeTakeOwnershipPrivilege') -notmatch 'S-1-5-21-' }
+    Chk 'hosts file clean'               { -not (Get-Content $HostsPath | Where-Object { $_ -notmatch '^\s*(#|$)' -and $_ -notmatch '^\s*(127\.0\.0\.1|::1)\s+localhost\s*$' }) }
+    Chk 'sethc/utilman are the originals' { -not ('sethc.exe', 'utilman.exe', 'osk.exe' | Where-Object { (Get-Item (Join-Path "$env:windir\System32" $_)).VersionInfo.OriginalFilename -match '(?i)^(cmd|powershell|pwsh|explorer)\.exe' }) }
+    Chk 'No WMI command consumers'       { -not (Get-CimInstance -Namespace root\subscription -ClassName CommandLineEventConsumer -ErrorAction SilentlyContinue) }
+    Chk 'Chrome/Edge Safe Browsing policy' { (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Google\Chrome').SafeBrowsingProtectionLevel -eq 1 }
     Chk 'No USERS$ share'                { -not (Get-SmbShare -Name 'USERS$' -ErrorAction SilentlyContinue) }
     Chk 'No listener named nc/bd/mfc/tini' { -not (Get-NetTCPConnection -State Listen | ForEach-Object { (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName } | Where-Object { $_ -match '^(nc|nc64|ncat|netcat|bd|mfc|tini)$' }) }
     $adminShort = @(Get-GroupMemberNames 'Administrators' | ForEach-Object { ($_ -split '\\')[-1] })
@@ -1155,7 +1342,7 @@ function Invoke-Verify {
 
 function Invoke-All {
     Invoke-Users; Invoke-Groups; Invoke-Passwords; Invoke-AccountPolicy; Invoke-LocalPolicy
-    Invoke-Defense; Invoke-RDP; Invoke-CIS; Invoke-Shares; Invoke-Services; Invoke-Backdoors; Invoke-Software
+    Invoke-Defense; Invoke-RDP; Invoke-CIS; Invoke-Shares; Invoke-Services; Invoke-Backdoors; Invoke-MalwareExtras; Invoke-Browsers; Invoke-Software
     Invoke-Files; Invoke-Updates; Invoke-Verify
 }
 
@@ -1183,15 +1370,17 @@ while ($true) {
    7) Remote Desktop (off / NLA) + Remote Assistance  15) Forensics helper (read-only)
    8) Shares (review / remove)              16) Create a required share
                                             17) CIS benchmark extras (L1)
+  18) Browser security policies             19) Extra malware checks (hosts, WMI, sethc, Defender scan)
    A) Run everything in recommended order    Q) Quit
 '@
     switch ((Read-Host 'Choice').ToLower()) {
         '1'  { Invoke-Users }        '2'  { Invoke-Groups }      '3'  { Invoke-Passwords }
         '4'  { Invoke-AccountPolicy } '5' { Invoke-LocalPolicy }  '6'  { Invoke-Defense }
         '7'  { Invoke-RDP }          '8'  { Invoke-Shares }      '9'  { Invoke-Services }
-        '10' { Invoke-Backdoors }    '11' { Invoke-Software }    '12' { Invoke-Files }
+        '10' { Invoke-Backdoors; Invoke-MalwareExtras }    '11' { Invoke-Software }    '12' { Invoke-Files }
         '13' { Invoke-Updates }      '14' { Invoke-Verify }      '15' { Invoke-Forensics }
         '16' { New-RequiredShare }   '17' { Invoke-CIS }
+        '18' { Invoke-Browsers }     '19' { Invoke-MalwareExtras }
         'a'  { Invoke-All }
         'q'  { Stop-Transcript | Out-Null; Write-Host "Done. Logs in $LogDir"; exit 0 }
         default { Write-Host 'Unknown choice.' }
