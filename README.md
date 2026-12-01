@@ -1,7 +1,8 @@
 # CP19 Hardening Scripts
 
 Menu-driven hardening scripts for CP19 practice and competition images, built from the CP-18 and CP-19
-answer keys and extended with CIS Level 1 benchmark items.
+answer keys and extended with CIS Level 1 benchmark items. Every scored item in the CP-19 Introductory, Round 1 and
+Round 2 vulnerability lists is covered (except the forensics answers).
 
 | Script | Target | Run as |
 |---|---|---|
@@ -70,8 +71,13 @@ Both have the same menu. Useful menu options:
 * `15` read-only forensics helper
 * `17` CIS Level 1 extras (Server 2022 profile, or Windows 11 Enterprise profile)
 * `18` browser security policies (Firefox / Chrome / Edge)
-* `19` extra malware checks: replaced `sethc.exe`/`utilman.exe`, hosts file, WMI persistence, inbound firewall rules
-  for odd programs, and a Defender quick scan
+* `19` extra malware checks: **web shells** in IIS folders (scripts in upload folders, or pages that launch programs),
+  replaced `sethc.exe`/`utilman.exe`, hosts file, WMI persistence, inbound firewall rules for odd programs, and a
+  Defender quick scan
+
+When the README requires IIS, **directory browsing is turned off** server-wide, on every site, and in any `web.config`
+that turns it back on. The IIS version header is also hidden. RDP **network level authentication** is set even when Remote
+Desktop is turned off.
 
 Both scripts find accounts with a **blank password**. Each account is probed at most once per 30 minutes, and never the
 signed-in user, so re-running can't trip the lockout threshold. Exploit scripts like `shellshock-exploit.py` are found by

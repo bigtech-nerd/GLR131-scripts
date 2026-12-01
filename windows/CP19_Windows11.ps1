@@ -44,6 +44,8 @@
         extra malware checks (menu 19: replaced sethc/utilman, hosts file, WMI persistence, inbound firewall rules,
         Defender quick scan), PowerShell 2.0 removed, built-in Administrator disabled (asks), blank-password and
         exploit-script checks on both Windows scripts, hidden MSI sub-components no longer listed one by one.
+    CP-19 rounds: IIS directory browsing off + web shell scan (menu 19), SharpHound/BloodHound archives, HFS,
+        Space Cadet Pinball, Minesweeper, NLA always on, WinSCP/OpenRocket in the update list.
 #>
 
 $ErrorActionPreference = 'Continue'
@@ -518,6 +520,10 @@ function Invoke-RDP {
     Step 'REMOTE DESKTOP'
     Get-ServiceAnswers
     $ts = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+    # NLA + TLS are set either way (CP-19 Win11 scored "RDP network level authentication enabled"); free if RDP is off
+    Set-Reg "$ts\WinStations\RDP-Tcp" 'UserAuthentication' 1
+    Set-Reg "$ts\WinStations\RDP-Tcp" 'SecurityLayer' 2
+    Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' 'UserAuthentication' 1
     if ($script:KeepRDP) {
         Set-Reg $ts 'fDenyTSConnections' 0
         Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' 'fDenyTSConnections' 0
@@ -646,7 +652,7 @@ function Invoke-Services {
         if ($s -and $s.StartType -eq 'Disabled') { Set-Service $n -StartupType Automatic -ErrorAction SilentlyContinue; Start-Service $n -ErrorAction SilentlyContinue; Ok "Re-enabled $n" }
     }
     if ($script:KeepFTP) { Warn 'FTP kept: in IIS Manager require SSL, disable anonymous auth, and do not delete files in the FTP root.' }
-    if ($script:KeepIIS) { Warn 'IIS kept: disable directory browsing and remove default/sample sites by hand.' }
+    if ($script:KeepIIS) { Invoke-IISHardening; Warn 'IIS kept: also remove default/sample sites the README does not need.' }
 }
 
 function Invoke-Updates {
@@ -667,7 +673,7 @@ function Invoke-Updates {
 
     Step 'APPLICATION VERSIONS (update the ones the README/key care about)'
     $apps = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
-        Where-Object { $_.DisplayName -match '(?i)chrome|firefox|notepad\+\+|7-zip|libreoffice|thunderbird|wireshark|vlc|putty|filezilla|adobe|java|python' } |
+        Where-Object { $_.DisplayName -match '(?i)chrome|firefox|notepad\+\+|7-zip|libreoffice|thunderbird|wireshark|vlc|putty|filezilla|winscp|openrocket|adobe|java|python' } |
         Select-Object DisplayName, DisplayVersion, InstallLocation
     $apps | Format-Table -AutoSize
     Warn 'Update these IN PLACE (default install location - moving them is a penalty): Chrome = chrome://settings/help, Firefox = Help > About,'
@@ -676,13 +682,72 @@ function Invoke-Updates {
         Write-Host "`nwinget sees these upgrades:" -ForegroundColor Yellow
         winget upgrade --accept-source-agreements 2>$null | Select-Object -First 40
         if (Ask 'Upgrade the common scored apps now (Notepad++, 7-Zip, LibreOffice, Firefox, Chrome, Thunderbird) in place?') {
-            foreach ($id in 'Notepad++.Notepad++', '7zip.7zip', 'TheDocumentFoundation.LibreOffice', 'Mozilla.Firefox', 'Google.Chrome', 'Mozilla.Thunderbird') {
+            foreach ($id in 'Notepad++.Notepad++', '7zip.7zip', 'TheDocumentFoundation.LibreOffice', 'WinSCP.WinSCP', 'Mozilla.Firefox', 'Google.Chrome', 'Mozilla.Thunderbird') {
                 winget upgrade --id $id --exact --silent --accept-source-agreements --accept-package-agreements 2>$null | Out-Null
                 Ok "winget upgrade $id (exit $LASTEXITCODE)"
             }
         }
         if (Ask 'Also run "winget upgrade --all"?') { winget upgrade --all --silent --accept-source-agreements --accept-package-agreements }
     } else { Warn 'winget not found - update apps from their own Help/About menus.' }
+}
+
+$AppCmd = "$env:windir\System32\inetsrv\appcmd.exe"
+
+# CP-19 R2 Server "IIS intranet web site directory browsing disabled": server-wide AND per site (a site's
+# web.config can turn it back on), plus a report of anything that still says enabled="true".
+function Invoke-IISHardening {
+    Step 'IIS HARDENING (README requires the web server)'
+    if (-not (Test-Path $AppCmd)) { Warn 'IIS management tools (appcmd.exe) not found - set Directory Browsing = Disabled in IIS Manager for every site.'; return }
+    & $AppCmd set config /section:system.webServer/directoryBrowse /enabled:false /commit:apphost | Out-Null
+    $sites = @(& $AppCmd list site /text:name 2>$null | Where-Object { $_ })
+    foreach ($site in $sites) {
+        & $AppCmd set config "$site" /section:system.webServer/directoryBrowse /enabled:false | Out-Null
+        Ok "Directory browsing disabled: $site"
+    }
+    # Hide the IIS / ASP.NET version banners and detailed errors
+    & $AppCmd set config /section:system.webServer/security/requestFiltering /removeServerHeader:true /commit:apphost 2>$null | Out-Null
+    & $AppCmd set config /section:system.webServer/httpErrors /errorMode:DetailedLocalOnly /commit:apphost 2>$null | Out-Null
+    foreach ($root in Get-WebRoots) {
+        Get-ChildItem -LiteralPath $root -Recurse -Filter web.config -File -ErrorAction SilentlyContinue |
+            Where-Object { Select-String -LiteralPath $_.FullName -Pattern '<directoryBrowse\s+enabled\s*=\s*"true"' -Quiet } |
+            ForEach-Object {
+                Warn "Still enables directory browsing: $($_.FullName)"
+                if (Ask "Set directoryBrowse enabled=""false"" in that web.config (backup kept in C:\CP_Logs)?") {
+                    Copy-Item -LiteralPath $_.FullName (Join-Path $LogDir ("web.config." + (Get-Date).Ticks + ".bak")) -Force
+                    $t = Get-Content -LiteralPath $_.FullName -Raw
+                    Set-Content -LiteralPath $_.FullName -Value ($t -replace '(<directoryBrowse\s+enabled\s*=\s*)"true"', '$1"false"') -Encoding UTF8
+                    Ok "Fixed $($_.FullName)"
+                }
+            }
+    }
+    Ok "IIS: directory browsing off on $($sites.Count) site(s), server header removed, detailed errors local-only."
+}
+
+# Physical folders of every IIS site/virtual directory, plus the default C:\inetpub
+function Get-WebRoots {
+    $roots = @('C:\inetpub')
+    if (Test-Path $AppCmd) {
+        $roots += @(& $AppCmd list vdir /text:physicalPath 2>$null | Where-Object { $_ } | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_) })
+    }
+    return @($roots | Where-Object { Test-Path -LiteralPath $_ } | Sort-Object -Unique)
+}
+
+# CP-19 R2 Server "Removed ASPX web shell" (C:\inetpub\wwwroot\workorders\uploads\thumb.aspx): server-side scripts
+# sitting in upload/image/temp folders, or pages that launch programs, are flagged for quarantine.
+function Find-WebShells {
+    $exts = '*.aspx', '*.ashx', '*.asmx', '*.asp', '*.php', '*.jsp', '*.jspx', '*.cshtml', '*.cfm', '*.pl', '*.cgi'
+    $found = 0
+    foreach ($root in Get-WebRoots) {
+        foreach ($f in Get-ChildItem -LiteralPath $root -Recurse -File -Include $exts -ErrorAction SilentlyContinue) {
+            $inDrop = $f.FullName -match '(?i)\\(uploads?|images?|img|pics?|photos?|temp|tmp|files|media|attachments?|thumbs?|cache|assets)\\'
+            $runs   = Select-String -LiteralPath $f.FullName -Pattern 'Process\.Start|ProcessStartInfo|System\.Diagnostics\.Process|cmd\.exe|powershell\.exe|WScript\.Shell|shell_exec|passthru|Runtime\.getRuntime' -Quiet -ErrorAction SilentlyContinue
+            if (-not ($inDrop -or $runs)) { continue }
+            $found++
+            Err "Possible web shell: $($f.FullName)$(if ($inDrop) { '   [script in an upload/media folder]' })$(if ($runs) { '   [starts programs]' })"
+            if (Ask "Quarantine $($f.Name)? (answer the forensics questions about it first)") { Move-ToQuarantine $f.FullName }
+        }
+    }
+    if ($found -eq 0) { Ok 'No web shells found in the web folders.' }
 }
 
 $HostsPath = "$env:windir\System32\drivers\etc\hosts"
@@ -764,7 +829,10 @@ function Invoke-Browsers {
 
 # Extra malware checks that the listener hunt cannot see
 function Invoke-MalwareExtras {
-    Step 'EXTRA MALWARE CHECKS (accessibility binaries, hosts file, WMI, firewall rules, Defender scan)'
+    Step 'EXTRA MALWARE CHECKS (web shells, accessibility binaries, hosts file, WMI, firewall rules, Defender scan)'
+
+    # 0. Web shells in IIS folders
+    try { Find-WebShells } catch { Warn "Web shell scan failed: $($_.Exception.Message)" }
 
     # 1. Accessibility binaries replaced by cmd.exe/powershell.exe: the copy is still Microsoft-signed, so look at the
     #    file's internal OriginalFilename. (Genuine files have their own internal names - utilman2.exe, SR.exe,
@@ -862,6 +930,8 @@ $ProhibitedRx = '(?i)wireshark|npcap|winpcap|ccleaner|bittorrent|utorrent|qbitto
                 '\bthc-hydra\b|\bhydra\b|metasploit|netbus|subseven|\btini\b|goose|\bcursor\b|tic ?tac ?toe|\bsteam\b|epic games|minecraft|roblox|' +
                 'solitaire|candy ?crush|teamviewer|anydesk|ammyy|radmin|logmein|keylogger|revo uninstaller|advanced systemcare|driver booster|' +
                 'iobit|mcafee webadvisor|tor browser|shareit|kazaa|\bemule\b|nicehash|\bxmrig\b|' +
+                '\bhfs\b|http file server|pinball|space cadet|minesweeper|sharphound|bloodhound|rubeus|powerview|' +
+                'kerbrute|lazagne|seatbelt|winpeas|impacket|\bchisel\b|ngrok|advanced ip scanner|netscan|softperfect|' +
                 '\bpython ?3|^python \d|python launcher|shellshock|\bnetcat\b|\bncat\b|zangband|minesweeper|' +
                 'spotify|discord|itunes|vlc media|kodi|plex|popcorn|tixati|deluge|transmission'
 function Invoke-Software {
@@ -975,7 +1045,7 @@ function Invoke-Files {
                 @(Get-ChildItem -LiteralPath $arcRoots -Recurse -Depth 5 -File -Force -Include *.zip, *.7z, *.rar, *.tar, *.gz, *.iso, *.msi, *.exe -ErrorAction SilentlyContinue)
     $arc = $arcFiles |
            Where-Object { $_.FullName -notmatch '(?i)\\(AppData|Windows|Program Files|Program Files \(x86\)|ProgramData\\Microsoft)\\' -and
-                          $_.Name -match '(?i)crack|hack|brutus|hydra|darknet|exploit|keylog|\brat\b|nmap|wireshark|metasploit|\bcain\b|ripper|hashcat|ophcrack|pyrdp|backdoor|payload|revshell|webshell|torrent|mimikatz' }
+                          $_.Name -match '(?i)crack|hack|brutus|hydra|darknet|exploit|keylog|\brat\b|nmap|wireshark|metasploit|\bcain\b|ripper|hashcat|ophcrack|pyrdp|backdoor|payload|revshell|webshell|torrent|mimikatz|sharphound|bloodhound|rubeus|powerview|kerbrute|lazagne|seatbelt|winpeas|impacket|\bhfs\b' }
     foreach ($a in $arc) {
         if (Test-InShare $a.FullName) { continue }
         if (Ask "Delete $($a.FullName)?") { Remove-Item -LiteralPath $a.FullName -Force; Ok "Deleted $($a.FullName)" }
@@ -1332,6 +1402,8 @@ function Invoke-Verify {
     Chk 'sethc/utilman are the originals' { -not ('sethc.exe', 'utilman.exe', 'osk.exe' | Where-Object { (Get-Item (Join-Path "$env:windir\System32" $_)).VersionInfo.OriginalFilename -match '(?i)^(cmd|powershell|pwsh|explorer)\.exe' }) }
     Chk 'No WMI command consumers'       { -not (Get-CimInstance -Namespace root\subscription -ClassName CommandLineEventConsumer -ErrorAction SilentlyContinue) }
     Chk 'Chrome/Edge Safe Browsing policy' { (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Google\Chrome').SafeBrowsingProtectionLevel -eq 1 }
+    Chk 'RDP NLA required'               { (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp').UserAuthentication -eq 1 }
+    if ($script:KeepIIS -and (Test-Path $AppCmd)) { Chk 'IIS directory browsing off' { (& $AppCmd list config /section:system.webServer/directoryBrowse /text:enabled) -notcontains 'true' } }
     Chk 'No USERS$ share'                { -not (Get-SmbShare -Name 'USERS$' -ErrorAction SilentlyContinue) }
     Chk 'No listener named nc/bd/mfc/tini' { -not (Get-NetTCPConnection -State Listen | ForEach-Object { (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName } | Where-Object { $_ -match '^(nc|nc64|ncat|netcat|bd|mfc|tini)$' }) }
     $adminShort = @(Get-GroupMemberNames 'Administrators' | ForEach-Object { ($_ -split '\\')[-1] })
