@@ -46,6 +46,9 @@
         exploit-script checks on both Windows scripts, hidden MSI sub-components no longer listed one by one.
     CP-19 rounds: IIS directory browsing off + web shell scan (menu 19), SharpHound/BloodHound archives, HFS,
         Space Cadet Pinball, Minesweeper, NLA always on, WinSCP/OpenRocket in the update list.
+    Scoring-category gaps: LibreOffice macro security, screen saver lock for every user, file permission audit
+        (menu 20), IIS FTP anonymous per README, signed vendor installers when there is no winget, Verify results
+        grouped by scoring category.
 #>
 
 $ErrorActionPreference = 'Continue'
@@ -465,6 +468,7 @@ function Invoke-LocalPolicy {
     Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\CredUI' 'EnumerateAdministrators' 0   # Enumerate admins on elevation = Disabled
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' 'ProtectionMode' 1
     Ok 'Security options set (blank passwords console-only, no anonymous SAM, SMB signing always, UAC, CAD, last user hidden).'
+    Set-ScreenSaverLock
 }
 
 function Invoke-Defense {
@@ -651,7 +655,7 @@ function Invoke-Services {
         $s = Get-Service -Name $n -ErrorAction SilentlyContinue
         if ($s -and $s.StartType -eq 'Disabled') { Set-Service $n -StartupType Automatic -ErrorAction SilentlyContinue; Start-Service $n -ErrorAction SilentlyContinue; Ok "Re-enabled $n" }
     }
-    if ($script:KeepFTP) { Warn 'FTP kept: in IIS Manager require SSL, disable anonymous auth, and do not delete files in the FTP root.' }
+    if ($script:KeepFTP) { Set-IISFtp }
     if ($script:KeepIIS) { Invoke-IISHardening; Warn 'IIS kept: also remove default/sample sites the README does not need.' }
 }
 
@@ -688,7 +692,7 @@ function Invoke-Updates {
             }
         }
         if (Ask 'Also run "winget upgrade --all"?') { winget upgrade --all --silent --accept-source-agreements --accept-package-agreements }
-    } else { Warn 'winget not found - update apps from their own Help/About menus.' }
+    } else { Update-AppsDirect }
 }
 
 $AppCmd = "$env:windir\System32\inetsrv\appcmd.exe"
@@ -750,6 +754,141 @@ function Find-WebShells {
     if ($found -eq 0) { Ok 'No web shells found in the web folders.' }
 }
 
+# Every Verify check is filed under one of the scoring categories, and FAILs are totalled per category at the end
+function Get-CheckCategory([string]$l) {
+    switch -Regex ($l) {
+        '(?i)screen saver|hosts file|LLMNR|WDigest|autologon|AlwaysInstall|share|Remote Desktop OFF|Remote Assistance' { return 'Uncategorized OS Settings' }
+        '(?i)listener|WMI|sethc|utilman|web shell' { return 'Malware' }
+        '(?i)console only|last signed' { return 'Local Policies' }
+        '(?i)blank|has a password|now has a password|Guest|is (NOT )?an administrator' { return 'User Auditing' }
+        '(?i)password|lockout|reversible|complexity' { return 'Account Policies' }
+        '(?i)Firewall|Defender|SmartScreen|exclusion|ASR' { return 'Defensive Countermeasures' }
+        '(?i)Windows Update|AUOptions' { return 'OS Updates' }
+        '(?i)Simple TCP|Remote Registry|service' { return 'Service Auditing' }
+        '(?i)SMB1|NLA|IIS|Chrome|Edge|LibreOffice|FTP' { return 'Application Security' }
+        '(?i)Everyone|signing|anonymous SAM|console only|last signed|enumerated|elevation|Take Ownership|UAC|Ctrl' { return 'Local Policies' }
+        default { return 'Uncategorized OS Settings' }
+    }
+}
+
+# LibreOffice macro security ("Required Application Settings"): High, locked by policy + each user's own settings file
+function Set-LibreOfficeSecurity {
+    $pol = 'HKLM:\SOFTWARE\Policies\LibreOffice\org.openoffice.Office.Common\Security\Scripting\MacroSecurityLevel'
+    Set-Reg $pol 'Value' '2' 'String'      # 0 low, 1 medium, 2 high, 3 very high
+    Set-Reg $pol 'Final' 1                 # locked: users cannot lower it
+    $n = 0
+    foreach ($f in Get-ChildItem 'C:\Users\*\AppData\Roaming\LibreOffice\4\user\registrymodifications.xcu' -Force -ErrorAction SilentlyContinue) {
+        $t = Get-Content -LiteralPath $f.FullName -Raw
+        $t = [regex]::Replace($t, '<item oor:path="/org\.openoffice\.Office\.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel"[^\n]*?</item>\r?\n?', '')
+        $t = $t.Replace('</oor:items>', '<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>2</value></prop></item>' + "`n</oor:items>")
+        Set-Content -LiteralPath $f.FullName -Value $t -Encoding UTF8 -NoNewline
+        $n++
+    }
+    Ok "LibreOffice: macro security High (locked by policy; $n user settings file(s) updated)."
+}
+
+# "Screen Locking": password-protected screen saver after 15 minutes for every user, including accounts created later
+function Set-ScreenSaverLock {
+    $vals = @{ ScreenSaveActive = '1'; ScreenSaverIsSecure = '1'; ScreenSaveTimeOut = '900' }
+    $hives = @(Get-ChildItem 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' } | ForEach-Object { "Registry::HKEY_USERS\$($_.PSChildName)" })
+    $loaded = $false
+    if (Test-Path 'C:\Users\Default\NTUSER.DAT') {
+        reg load 'HKU\CP_Default' 'C:\Users\Default\NTUSER.DAT' 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) { $hives += 'Registry::HKEY_USERS\CP_Default'; $loaded = $true }
+    }
+    foreach ($h in $hives) {
+        foreach ($k in $vals.Keys) { Set-Reg "$h\Software\Policies\Microsoft\Windows\Control Panel\Desktop" $k $vals[$k] 'String' }
+    }
+    if ($loaded) { [gc]::Collect(); Start-Sleep -Milliseconds 300; reg unload 'HKU\CP_Default' 2>$null | Out-Null }
+    Ok "Screen saver lock: password-protected after 15 minutes for $($hives.Count) profile(s) (incl. the default for new users)."
+}
+
+# "Operating System Permissions": system folders and service programs that ordinary users can modify are a classic
+# privilege-escalation hole (replace the file, wait for the service to run it as SYSTEM).
+function Invoke-PermissionAudit {
+    Step 'OPERATING SYSTEM PERMISSIONS (folders and service programs ordinary users can modify)'
+    $weak = '^(Everyone|BUILTIN\\Users|NT AUTHORITY\\Authenticated Users|BUILTIN\\Guests|NT AUTHORITY\\ANONYMOUS LOGON)$'
+    $writeRights = 'FullControl|Modify|Write|CreateFiles|AppendData|ChangePermissions|TakeOwnership'
+    $targets = [ordered]@{}
+    foreach ($p in "$env:windir", "$env:windir\System32", "$env:ProgramFiles", "${env:ProgramFiles(x86)}", "$env:windir\System32\drivers\etc") { if ($p -and (Test-Path $p)) { $targets[$p] = 'system folder' } }
+    foreach ($s in Get-CimInstance Win32_Service -ErrorAction SilentlyContinue) {
+        if (-not $s.PathName) { continue }
+        $exe = if ($s.PathName -match '^\s*"([^"]+)"') { $Matches[1] } elseif ($s.PathName -match '^\s*(\S+\.exe)') { $Matches[1] } else { $null }
+        if ($exe -and (Test-Path -LiteralPath $exe)) { $targets[$exe] = "program of service $($s.Name)" }
+        # Unquoted path with spaces: C:\Program Files\App Dir\svc.exe can be hijacked by C:\Program.exe
+        if ($s.PathName -notmatch '^\s*"' -and $s.PathName -match '^\s*([A-Za-z]:\\[^"]*?\s[^"]*?\.exe)') { Warn "Unquoted service path with spaces (hijackable): $($s.Name) -> $($s.PathName)" }
+    }
+    $found = 0
+    foreach ($path in $targets.Keys) {
+        try { $acl = Get-Acl -LiteralPath $path -ErrorAction Stop } catch { continue }
+        $bad = @($acl.Access | Where-Object { $_.AccessControlType -eq 'Allow' -and -not $_.IsInherited -and "$($_.IdentityReference)" -match $weak -and "$($_.FileSystemRights)" -match $writeRights })
+        if (-not $bad) { continue }
+        $found++
+        Err "$path ($($targets[$path])) can be modified by: $(($bad | ForEach-Object { "$($_.IdentityReference) [$($_.FileSystemRights)]" }) -join '; ')"
+        if (Ask "Remove those write permissions from $path? (read access stays)") {
+            try {
+                foreach ($r in $bad) { [void]$acl.RemoveAccessRuleSpecific($r) }
+                Set-Acl -LiteralPath $path -AclObject $acl -ErrorAction Stop
+                Ok "Fixed permissions on $path"
+            } catch { Err "Could not change $path : $($_.Exception.Message)" }
+        }
+    }
+    if ($found -eq 0) { Ok 'No system folder or service program is writable by ordinary users.' }
+}
+
+# Server 2022 has no winget: update the commonly scored apps from the vendors' own installers, and only run an installer
+# whose digital signature is valid and from the expected publisher. Updates happen in place (default location).
+function Update-AppsDirect {
+    $installed = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | ForEach-Object { $_.DisplayName })
+    $apps = @(
+        @{ Name = 'Mozilla Firefox'; Match = '^Mozilla Firefox'; Signer = 'Mozilla Corporation'; Url = 'https://download.mozilla.org/?product=firefox-latest-ssl&os=win64&lang=en-US'; File = 'firefox-setup.exe'; Args = '/S' },
+        @{ Name = 'Google Chrome'; Match = '^Google Chrome$'; Signer = 'Google LLC'; Url = 'https://dl.google.com/chrome/install/googlechromestandaloneenterprise64.msi'; File = 'chrome.msi'; Args = '' },
+        @{ Name = 'Notepad++'; Match = '^Notepad\+\+'; Signer = 'Notepad\+\+|Don HO'; Url = 'github:notepad-plus-plus/notepad-plus-plus:Installer\.x64\.exe$'; File = 'npp-setup.exe'; Args = '/S' }
+    )
+    $dir = Join-Path $env:TEMP 'cp_app_updates'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    foreach ($a in $apps) {
+        if (-not ($installed | Where-Object { $_ -match $a.Match })) { continue }
+        if (-not (Ask "Download the latest $($a.Name) from its official site and install it over the current one?")) { continue }
+        $url = $a.Url
+        try {
+            if ($url -like 'github:*') {
+                $parts = $url.Split(':')
+                $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$($parts[1])/releases/latest" -UseBasicParsing -ErrorAction Stop
+                $url = ($rel.assets | Where-Object { $_.name -match $parts[2] } | Select-Object -First 1).browser_download_url
+                if (-not $url) { Warn "No installer found in the latest $($a.Name) release."; continue }
+            }
+            $out = Join-Path $dir $a.File
+            Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing -ErrorAction Stop
+        } catch { Warn "Download of $($a.Name) failed: $($_.Exception.Message)"; continue }
+        if (-not (Test-Path $out)) { Warn "Download of $($a.Name) failed."; continue }
+        $sig = Get-AuthenticodeSignature -FilePath $out
+        if ($sig.Status -ne 'Valid' -or "$($sig.SignerCertificate.Subject)" -notmatch $a.Signer) {
+            Err "$($a.Name) installer signature is not valid / not from $($a.Signer) - NOT running it."; Remove-Item $out -Force -ErrorAction SilentlyContinue; continue
+        }
+        if ($out -like '*.msi') { Start-Process msiexec.exe -ArgumentList "/i `"$out`" /qn /norestart" -Wait }
+        else { Start-Process -FilePath $out -ArgumentList $a.Args -Wait }
+        Ok "$($a.Name) updated (signed by $($sig.SignerCertificate.Subject))."
+        Remove-Item $out -Force -ErrorAction SilentlyContinue
+    }
+    Warn 'WinSCP, 7-Zip, LibreOffice and other apps: update with their own installer or Help > Check for updates.'
+}
+
+# IIS FTP server kept: anonymous logins only if the README wants them
+function Set-IISFtp {
+    if (-not (Test-Path $AppCmd)) { Warn 'FTP kept: in IIS Manager set FTP Authentication per the README and do not delete files in the FTP root.'; return }
+    $ftpSites = @(& $AppCmd list site /text:name 2>$null | Where-Object { $_ } | Where-Object { (& $AppCmd list site "$_" /text:bindings 2>$null) -match 'ftp/' })
+    if (-not $ftpSites) { Warn 'No IIS FTP site found.'; return }
+    $anon = Ask 'Does the README say FTP must allow ANONYMOUS login?'
+    foreach ($site in $ftpSites) {
+        & $AppCmd set site "$site" "/ftpServer.security.authentication.anonymousAuthentication.enabled:$($anon.ToString().ToLower())" | Out-Null
+        & $AppCmd set site "$site" '/ftpServer.security.authentication.basicAuthentication.enabled:true' | Out-Null
+        & $AppCmd set site "$site" '/ftpServer.logFile.enabled:true' | Out-Null
+        Ok "FTP site '$site': anonymous=$anon, basic auth on, logging on."
+    }
+    Warn 'FTP: requiring SSL needs a certificate - set it in IIS Manager only if the README asks. Never delete files in the FTP root.'
+}
+
 $HostsPath = "$env:windir\System32\drivers\etc\hosts"
 
 # "The majority of Windows updates are installed": search, download and install through the Windows Update Agent
@@ -776,7 +915,7 @@ function Install-WindowsUpdates {
 # Browser security settings are scored as "Application Security": pop-ups, Safe Browsing / SmartScreen,
 # dangerous downloads, saved passwords. Enterprise policies enforce them for every user.
 function Invoke-Browsers {
-    Step 'BROWSER SECURITY POLICIES (Firefox / Chrome / Edge)'
+    Step 'APPLICATION SECURITY: BROWSERS + LIBREOFFICE'
     foreach ($b in @(@('HKLM:\SOFTWARE\Policies\Google\Chrome', 'Chrome'), @('HKLM:\SOFTWARE\Policies\Microsoft\Edge', 'Edge'))) {
         $k = $b[0]
         Set-Reg $k 'SafeBrowsingProtectionLevel' 1
@@ -824,6 +963,7 @@ function Invoke-Browsers {
         $found = $true
     }
     if (-not $found) { Warn 'Firefox not found in Program Files - skipped (fine if it is not installed).' }
+    Set-LibreOfficeSecurity
     Warn 'Restart open browsers so they load the policies (chrome://policy, edge://policy, about:policies to confirm).'
 }
 
@@ -1361,7 +1501,13 @@ function Invoke-CIS {
 function Invoke-Verify {
     Step 'VERIFICATION'
     # ErrorActionPreference Stop: a missing registry key becomes a clean FAIL instead of a red error
-    function Chk($label, [scriptblock]$t) { $r = $false; $ErrorActionPreference = 'Stop'; try { $r = [bool](& $t) } catch {}; $ErrorActionPreference = 'Continue'; if ($r) { Write-Host "  OK    $label" -ForegroundColor Green } else { Write-Host "  FAIL  $label" -ForegroundColor Red } }
+    $script:CatFail = @{}; $script:CatTotal = @{}
+    function Chk($label, [scriptblock]$t) {
+        $c = Get-CheckCategory $label; $script:CatTotal[$c] = 1 + [int]$script:CatTotal[$c]
+        $r = $false; $ErrorActionPreference = 'Stop'; try { $r = [bool](& $t) } catch {}; $ErrorActionPreference = 'Continue'
+        if ($r) { Write-Host "  OK    [$c] $label" -ForegroundColor Green }
+        else { Write-Host "  FAIL  [$c] $label" -ForegroundColor Red; $script:CatFail[$c] = 1 + [int]$script:CatFail[$c] }
+    }
     $L = Export-SecPolicy
     Chk 'Min password length >= 14'      { [int](Get-InfValue $L 'System Access' 'MinimumPasswordLength') -ge 14 }
     Chk 'Complexity on'                  { (Get-InfValue $L 'System Access' 'PasswordComplexity') -eq '1' }
@@ -1404,17 +1550,26 @@ function Invoke-Verify {
     Chk 'Chrome/Edge Safe Browsing policy' { (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Google\Chrome').SafeBrowsingProtectionLevel -eq 1 }
     Chk 'RDP NLA required'               { (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp').UserAuthentication -eq 1 }
     if ($script:KeepIIS -and (Test-Path $AppCmd)) { Chk 'IIS directory browsing off' { (& $AppCmd list config /section:system.webServer/directoryBrowse /text:enabled) -notcontains 'true' } }
+    Chk 'LibreOffice macro security High' { (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\LibreOffice\org.openoffice.Office.Common\Security\Scripting\MacroSecurityLevel').Value -eq '2' }
+    Chk 'Screen saver lock (password, 15 min)' { (Get-ItemProperty 'HKCU:\Software\Policies\Microsoft\Windows\Control Panel\Desktop').ScreenSaverIsSecure -eq '1' }
     Chk 'No USERS$ share'                { -not (Get-SmbShare -Name 'USERS$' -ErrorAction SilentlyContinue) }
     Chk 'No listener named nc/bd/mfc/tini' { -not (Get-NetTCPConnection -State Listen | ForEach-Object { (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName } | Where-Object { $_ -match '^(nc|nc64|ncat|netcat|bd|mfc|tini)$' }) }
     $adminShort = @(Get-GroupMemberNames 'Administrators' | ForEach-Object { ($_ -split '\\')[-1] })
     foreach ($a in $script:AuthAdmins) { $n = $a; Chk "$n is an administrator" { $adminShort -contains $n } }
     foreach ($u in $script:AuthUsers)  { $n = $u; Chk "$n is NOT an administrator" { $adminShort -notcontains $n } }
+    Write-Host "`n--- Results by scoring category ---" -ForegroundColor Cyan
+    foreach ($k in 'Account Policies', 'Application Security', 'Defensive Countermeasures', 'Local Policies', 'OS Updates', 'Malware', 'Service Auditing', 'Uncategorized OS Settings', 'User Auditing') {
+        if (-not $script:CatTotal[$k]) { continue }
+        if ($script:CatFail[$k]) { Write-Host ('  {0,-28} {1} of {2} FAIL' -f $k, $script:CatFail[$k], $script:CatTotal[$k]) -ForegroundColor Red }
+        else { Write-Host ('  {0,-28} all {1} OK' -f $k, $script:CatTotal[$k]) -ForegroundColor Green }
+    }
+    Write-Host '  Forensic Questions / Prohibited Files / Unwanted Software: answer and review by hand (menus 15, 11, 12)'
     Write-Host "`nManual: install ALL Windows updates + reboot, update Notepad++/7-Zip/LibreOffice/browsers in place, re-read the README for required services and software." -ForegroundColor Yellow
 }
 
 function Invoke-All {
     Invoke-Users; Invoke-Groups; Invoke-Passwords; Invoke-AccountPolicy; Invoke-LocalPolicy
-    Invoke-Defense; Invoke-RDP; Invoke-CIS; Invoke-Shares; Invoke-Services; Invoke-Backdoors; Invoke-MalwareExtras; Invoke-Browsers; Invoke-Software
+    Invoke-Defense; Invoke-RDP; Invoke-CIS; Invoke-PermissionAudit; Invoke-Shares; Invoke-Services; Invoke-Backdoors; Invoke-MalwareExtras; Invoke-Browsers; Invoke-Software
     Invoke-Files; Invoke-Updates; Invoke-Verify
 }
 
@@ -1442,7 +1597,8 @@ while ($true) {
    7) Remote Desktop (off / NLA) + Remote Assistance  15) Forensics helper (read-only)
    8) Shares (review / remove)              16) Create a required share
                                             17) CIS benchmark extras (L1)
-  18) Browser security policies             19) Extra malware checks (hosts, WMI, sethc, Defender scan)
+  18) Browsers + LibreOffice security       19) Extra malware checks (web shells, hosts, WMI, sethc, Defender)
+  20) File permission audit (OS permissions)
    A) Run everything in recommended order    Q) Quit
 '@
     switch ((Read-Host 'Choice').ToLower()) {
@@ -1452,7 +1608,7 @@ while ($true) {
         '10' { Invoke-Backdoors; Invoke-MalwareExtras }    '11' { Invoke-Software }    '12' { Invoke-Files }
         '13' { Invoke-Updates }      '14' { Invoke-Verify }      '15' { Invoke-Forensics }
         '16' { New-RequiredShare }   '17' { Invoke-CIS }
-        '18' { Invoke-Browsers }     '19' { Invoke-MalwareExtras }
+        '18' { Invoke-Browsers }     '19' { Invoke-MalwareExtras }   '20' { Invoke-PermissionAudit }
         'a'  { Invoke-All }
         'q'  { Stop-Transcript | Out-Null; Write-Host "Done. Logs in $LogDir"; exit 0 }
         default { Write-Host 'Unknown choice.' }

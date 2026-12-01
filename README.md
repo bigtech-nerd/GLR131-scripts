@@ -33,15 +33,20 @@ Pick menu items one at a time, or `A` to run everything in the recommended order
 
 * `20` read-only forensics helper (base64/ROT13/hex decoding, media file locations, listening ports)
 * `22` CIS Level 1 extras
-* `23` browser security policies (Firefox / Chromium / Chrome)
+* `23` application security: browser policies (Firefox / Chromium / Chrome) and LibreOffice macro security High
 
 Services the README requires are **installed if missing, started, protected from removal and hardened**:
 
 * Apache: version hidden, PHP hardened
 * MySQL/MariaDB: no anonymous users, no remote root, no test database, localhost only
 * Samba: SMB1 off, signing mandatory
+* nginx: version hidden, directory listing off
+* Postfix/Dovecot: no open relay, VRFY off, no plain-text logins without TLS
+* PostgreSQL: localhost only, passwordless (`trust`) logins replaced
 * vsftpd: SSL on, and set to the README's mode: local users, anonymous-only (CP19 Mint Training 2: "FTP users must
   logon as anonymous") or both
+
+NFS exports with `no_root_squash` or `insecure` are flagged and fixed ("File Sharing").
 
 If removing a prohibited package would also uninstall something else, the script lists it and asks first. For example,
 purging `socat` on Ubuntu also removes `mariadb-server`, and a database the README requires is never removed.
@@ -71,6 +76,8 @@ Both have the same menu. Useful menu options:
 * `15` read-only forensics helper
 * `17` CIS Level 1 extras (Server 2022 profile, or Windows 11 Enterprise profile)
 * `18` browser security policies (Firefox / Chrome / Edge)
+* `20` file permission audit: system folders and service programs ordinary users can modify, plus unquoted
+  service paths ("Operating System Permissions")
 * `19` extra malware checks: **web shells** in IIS folders (scripts in upload folders, or pages that launch programs),
   replaced `sethc.exe`/`utilman.exe`, hosts file, WMI persistence, inbound firewall rules for odd programs, and a
   Defender quick scan
@@ -83,11 +90,23 @@ Both scripts find accounts with a **blank password**. Each account is probed at 
 signed-in user, so re-running can't trip the lockout threshold. Exploit scripts like `shellshock-exploit.py` are found by
 name, and every other script in user folders is listed in `C:\CP_Logs\scripts_to_review.txt` to open by hand.
 
+Also set: LibreOffice macro security High (locked by policy and in each user's settings) and a password-protected
+screen saver after 15 minutes for every user, including accounts created later. When you keep the IIS FTP server,
+anonymous logins follow the README. Without winget (Server 2022), Firefox, Chrome and Notepad++ can be updated from
+their official sites, and an installer only runs if its digital signature is valid and from the right publisher.
+
 Windows 11 differences: Remote Desktop is turned **off** unless you say the README requires it (most Win11 keys score
 "Remote desktop sharing is turned off"). Apps are updated in place with `winget`.
 
 Logs go to `C:\CP_Logs`, and quarantined files to `C:\CP_Quarantine`. Reboot afterwards: Windows updates, LSA protection
 and the SMB1 client change apply after a restart.
+
+## Verification by scoring category
+
+The final verification step (Linux menu `19`, Windows menu `14`) files every check under the scoring categories
+(Account Policies, Application Security, Defensive Countermeasures, Local Policies, OS Updates, Malware, Prohibited
+Files, Unwanted Software, Service Auditing, Uncategorized OS Settings, User Auditing). It ends with a per-category
+summary, so you can see where points are still missing.
 
 ## Values worth knowing
 

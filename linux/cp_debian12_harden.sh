@@ -21,6 +21,8 @@
 #  - software archives (pyrdp-master.zip, brutus*.zip...) in /usr/games, /opt and /home offered for removal
 #  - more prohibited packages (amule, doona, xprobe, ophcrack, qbittorrent...); perl/python3 protected (penalty)
 #  - more packages force-updated (vsftpd, thunderbird, gimp, firefox) when installed
+# v6: LibreOffice macro security, kept nginx/Postfix/Dovecot/PostgreSQL hardened, NFS exports, verify results
+#  grouped by the 14 scoring categories.
 # v5c: purge guard fixed (apt "Purg" lines), FTP mode question (anonymous-only / local / both), tcp_rfc1337.
 # v5: README-required packages and services installed+started (X2Go, Apache...), MySQL/PHP/Samba hardening,
 #  browser policies (menu 23), snap refresh, dpkg --verify reinstall, ld.so.preload + timer checks, minlen 14.
@@ -137,7 +139,7 @@ ensure_running() { # ensure_running "label" pkg unit   (a README-required servic
 # Browser security settings are scored as "Application Security" (pop-ups, deceptive-site warnings, add-on install
 # warnings, saved passwords). Enterprise policy files enforce them for every user and survive browser updates.
 sec_browsers() {
-    printSection "BROWSER SECURITY POLICIES (Firefox / Chromium / Chrome)"
+    printSection "APPLICATION SECURITY: BROWSERS + LIBREOFFICE"
     local d wrote=0
     local FF='{
   "policies": {
@@ -186,6 +188,34 @@ sec_browsers() {
         mkdir -p "$d"; printf '%s\n' "$CR" > "$d/cp-security.json"; chmod 644 "$d/cp-security.json"
     done
     printStatus "Chromium/Chrome/Edge: Safe Browsing on, pop-ups blocked, dangerous downloads blocked, no saved passwords."
+    # --- LibreOffice macro security ("Required Application Settings"): High, locked, for every user ---
+    local lo xcd uf lvl=2
+    for lo in /usr/lib/libreoffice /opt/libreoffice*; do
+        [[ -d "$lo/share/registry" ]] || continue
+        xcd="$lo/share/registry/zz-cp-macro-security.xcd"
+        cat > "$xcd" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<oor:data xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:oor="http://openoffice.org/2001/registry">
+<dependency file="main"/>
+<oor:component-data oor:name="Common" oor:package="org.openoffice.Office">
+ <node oor:name="Security">
+  <node oor:name="Scripting">
+   <prop oor:name="MacroSecurityLevel" oor:finalized="true"><value>2</value></prop>
+  </node>
+ </node>
+</oor:component-data>
+</oor:data>
+EOF
+        chmod 644 "$xcd"; printStatus "LibreOffice ($lo): macro security High (locked for all users)."
+    done
+    # per-user settings file (what the GUI writes, and what a checker may read)
+    for uf in /home/*/.config/libreoffice/4/user/registrymodifications.xcu /root/.config/libreoffice/4/user/registrymodifications.xcu; do
+        [[ -f "$uf" ]] || continue
+        backup_file "$uf"
+        sed -i '/oor:path="\/org.openoffice.Office.Common\/Security\/Scripting"><prop oor:name="MacroSecurityLevel"/d' "$uf"
+        sed -i "s#</oor:items>#<item oor:path=\"/org.openoffice.Office.Common/Security/Scripting\"><prop oor:name=\"MacroSecurityLevel\" oor:op=\"fuse\"><value>$lvl</value></prop></item>\n</oor:items>#" "$uf"
+        printStatus "LibreOffice macro security High in $uf"
+    done
     printWarning "Restart any open browser so it picks up the policies (Firefox: about:policies to confirm)."
 }
 
@@ -1089,11 +1119,72 @@ EOF
         systemctl is-active --quiet "$s" 2>/dev/null && { systemctl disable --now "$s"; printStatus "Disabled: $s"; }
     done
     # --- Services that might be REQUIRED by the README: ask for each one that is running ---
-    for s in nginx squid avahi-daemon bluetooth isc-dhcp-server slapd nfs-server rpcbind snmpd; do
+    for s in nginx squid avahi-daemon bluetooth isc-dhcp-server slapd nfs-server rpcbind snmpd postgresql; do
         if systemctl is-active --quiet "$s" 2>/dev/null; then
             yesno "$s is running. Is it NOT required by the README (disable it)?" && drop_service "$s" "$s" ""
         fi
     done
+
+    # --- Hardening for other services the README may require (only when they are still running = kept) ---
+    if systemctl is-active --quiet nginx 2>/dev/null && [[ -d /etc/nginx ]]; then
+        protect_family '^nginx(-.*)?$'
+        local ng=/etc/nginx/conf.d/cp-hardening.conf
+        cp -a /etc/nginx /tmp/nginx.pre 2>/dev/null
+        mkdir -p /etc/nginx/conf.d
+        grep -rqsE '^\s*server_tokens' /etc/nginx/nginx.conf /etc/nginx/conf.d/ || printf 'server_tokens off;\n' > "$ng"
+        # -R follows the sites-enabled symlinks; --follow-symlinks edits the real file instead of replacing the link
+        grep -RlE '^\s*autoindex\s+on' /etc/nginx/sites-enabled /etc/nginx/conf.d 2>/dev/null | sort -u | while IFS= read -r f; do sed -i --follow-symlinks -E 's/^(\s*)autoindex\s+on/\1autoindex off/' "$f"; printStatus "nginx: autoindex off in $f"; done
+        if nginx -t >/dev/null 2>&1; then systemctl reload nginx; printStatus "nginx (kept): version hidden, directory listing off."
+        else rm -rf /etc/nginx; cp -a /tmp/nginx.pre /etc/nginx; printError "nginx rejected the changes - restored."; fi
+    fi
+    if [[ $mailYN == yes ]] && command -v postconf >/dev/null 2>&1; then
+        protect_family '^(postfix|postfix-.*)$'
+        backup_file /etc/postfix/main.cf
+        postconf -e 'smtpd_banner = $myhostname ESMTP' 'disable_vrfy_command = yes' 'smtpd_helo_required = yes' \
+                    'smtpd_relay_restrictions = permit_mynetworks permit_sasl_authenticated defer_unauth_destination' \
+                    'smtpd_tls_security_level = may' 'smtp_tls_security_level = may' 2>/dev/null
+        if postconf -h mynetworks 2>/dev/null | grep -qE '0\.0\.0\.0/0|::/0'; then
+            printWarning "Postfix mynetworks allows the whole internet (open relay):"; postconf -h mynetworks
+            yesno "Set mynetworks to localhost only?" && postconf -e 'mynetworks = 127.0.0.0/8 [::1]/128'
+        fi
+        postfix check 2>/dev/null && systemctl reload postfix 2>/dev/null
+        printStatus "Postfix (kept): no open relay, VRFY off, HELO required, banner hides the version."
+    fi
+    if [[ $mailYN == yes && -f /etc/dovecot/conf.d/10-auth.conf ]]; then
+        protect_family '^dovecot-.*$'
+        backup_file /etc/dovecot/conf.d/10-auth.conf
+        sed -i -E 's/^\s*#?\s*disable_plaintext_auth\s*=.*/disable_plaintext_auth = yes/' /etc/dovecot/conf.d/10-auth.conf
+        doveconf -n >/dev/null 2>&1 && systemctl reload dovecot 2>/dev/null
+        printStatus "Dovecot (kept): plain-text logins only over TLS."
+    fi
+    if systemctl is-active --quiet postgresql 2>/dev/null; then
+        protect_family '^postgresql(-[0-9.]+)?$|^postgresql-common$'
+        local pgc pgh
+        for pgc in /etc/postgresql/*/main/postgresql.conf; do
+            [[ -f "$pgc" ]] || continue
+            backup_file "$pgc"
+            sed -i -E "s/^\s*#?\s*listen_addresses\s*=.*/listen_addresses = 'localhost'/" "$pgc"
+            printStatus "PostgreSQL: listening on localhost only ($pgc)"
+            pgh="$(dirname "$pgc")/pg_hba.conf"
+            if grep -qE '^[^#].*\strust\s*$' "$pgh" 2>/dev/null; then
+                printWarning "PostgreSQL lets these connect WITHOUT a password (trust):"; grep -E '^[^#].*\strust\s*$' "$pgh"
+                if yesno "Require passwords instead (trust -> scram-sha-256)?"; then
+                    backup_file "$pgh"; sed -i -E 's/^([^#].*\s)trust(\s*)$/\1scram-sha-256\2/' "$pgh"; printStatus "pg_hba.conf: trust removed."
+                fi
+            fi
+        done
+        systemctl restart postgresql 2>/dev/null
+    fi
+    # --- NFS exports ("File Sharing"): no_root_squash lets a client's root own the server's files ---
+    if [[ -s /etc/exports ]] && grep -qvE '^\s*(#|$)' /etc/exports; then
+        printWarning "NFS exports:"; grep -vE '^\s*(#|$)' /etc/exports
+        if grep -qE 'no_root_squash|insecure|\*\(rw' /etc/exports && yesno "Make them safer (no_root_squash -> root_squash, drop 'insecure')? Say no if NFS is not required and just disable it"; then
+            backup_file /etc/exports
+            sed -i -E 's/no_root_squash/root_squash/g; s/,insecure\b//g; s/\(insecure,/(/g' /etc/exports
+            command -v exportfs >/dev/null 2>&1 && exportfs -ra 2>/dev/null
+            printStatus "NFS exports: root squashed, privileged ports only."
+        fi
+    fi
 
     # Required services last: something stopped above (e.g. nginx) may have been blocking them
     [[ $httpYN == yes ]] && { systemctl restart apache2 >/dev/null 2>&1; systemctl is-active --quiet apache2 && printStatus "Apache is running." || printError "Apache (README-required) is NOT running - check: systemctl status apache2"; }
@@ -1683,7 +1774,30 @@ sec_ensure_ssh() {
 
 sec_verify() {
     printSection "SCORING VERIFICATION"
-    chk() { if eval "$2" >/dev/null 2>&1; then echo -e "  ${GREEN}OK${NC}   $1"; else echo -e "  ${RED}FAIL${NC} $1"; fi; }
+    # Every check is filed under one of the scoring categories, and FAILs are totalled per category at the end
+    declare -gA CP_FAILS=(); declare -gA CP_TOTAL=()
+    cp_cat() {
+        local l="${1,,}"
+        case "$l" in
+            *ufw*|*firewall*|*apparmor*|*auditd*|*rsyslog*) echo "Defensive Countermeasures" ;;
+            *backdoor*|*netcat*|*nc.traditional*|*listener*|*ld.so.preload*|*"modified package"*|*crontab*) echo "Malware" ;;
+            *mp3*|*media*|*archive*) echo "Prohibited Files" ;;
+            *"removed/disabled"*|*"disabled/removed"*|*"still running"*|*running*|*"is in group"*) [[ "$l" =~ is\ in\ group ]] && echo "User Auditing" || echo "Service Auditing" ;;
+            *"still installed"*) echo "Application Security" ;;
+            *wireshark*|*zangband*|*aisleriot*|*" removed"*) echo "Unwanted Software" ;;
+            *upgradable*|*upgrade*|*package-list*|*unattended*|*"update manager"*|*updates*) echo "OS Updates" ;;
+            *password*|*minlen*|*pass_*|*pwquality*|*faillock*|*lockout*|*nullok*|*remember*) [[ "$l" =~ blank|empty|root\ password|must\ change ]] && echo "User Auditing" || echo "Account Policies" ;;
+            *sudo*|*nopasswd*) [[ "$l" =~ sudo\ group ]] && echo "User Auditing" || echo "Local Policies" ;;
+            *uid*|*guest*|*"sudo group"*|*"in group"*) echo "User Auditing" ;;
+            *ssh*|*apache*|*php*|*ftp*|*vsftpd*|*database*|*firefox*|*chromium*|*browser*|*libreoffice*|*nginx*|*postfix*) echo "Application Security" ;;
+            *) echo "Uncategorized OS Settings" ;;
+        esac
+    }
+    chk() {
+        local c; c=$(cp_cat "$1"); CP_TOTAL[$c]=$(( ${CP_TOTAL[$c]:-0} + 1 ))
+        if eval "$2" >/dev/null 2>&1; then echo -e "  ${GREEN}OK${NC}   [$c] $1"
+        else echo -e "  ${RED}FAIL${NC} [$c] $1"; CP_FAILS[$c]=$(( ${CP_FAILS[$c]:-0} + 1 )); fi
+    }
     local p u
     chk "UFW active"                         "ufw status | grep -q 'Status: active'"
     chk "FTP server removed/disabled"        "! dpkg -s vsftpd 2>/dev/null | grep -q 'Status: install ok installed' || [[ '$ftpYN' == yes ]]"
@@ -1727,6 +1841,8 @@ sec_verify() {
     chk "Time sync running"                  "systemctl is-active --quiet systemd-timesyncd || systemctl is-active --quiet chrony"
     chk "No .rhosts/.netrc in homes"         "[[ -z \$(find /home /root -maxdepth 2 \( -name .rhosts -o -name .netrc \) 2>/dev/null) ]]"
     chk "Firefox policy file present"         "[[ -s /etc/firefox/policies/policies.json ]]"
+    chk "LibreOffice macro security High"     "[[ ! -d /usr/lib/libreoffice ]] || [[ -f /usr/lib/libreoffice/share/registry/zz-cp-macro-security.xcd ]]"
+    chk "NFS exports without no_root_squash"  "! grep -qE '^[^#]*no_root_squash' /etc/exports 2>/dev/null"
     chk "No /etc/ld.so.preload"               "[[ ! -s /etc/ld.so.preload ]]"
     chk "No modified package binaries"        "[[ -z \$(dpkg --verify 2>/dev/null | awk '\$2 != \"c\" && \$1 ~ /5/') ]]"
     chk "TIME-WAIT assassination protection"  "[[ \$(sysctl -n net.ipv4.tcp_rfc1337) == 1 ]]"
@@ -1754,6 +1870,14 @@ sec_verify() {
     for u in "${NEW_USERS[@]}"; do chk "$u must change password at login" "chage -l $u | grep -i 'Last password change' | grep -qi 'password must be changed'"; done
     chk "Nothing left upgradable (systemd/browser/openssh)" "! apt list --upgradable 2>/dev/null | grep -E '^(systemd|chromium|firefox-esr|openssh-server)/'"
 
+    echo -e "\n${BLUE}--- Results by scoring category ---${NC}"
+    local k
+    for k in "Account Policies" "Application Security" "Defensive Countermeasures" "Local Policies" "OS Updates" "Malware" "Prohibited Files" "Unwanted Software" "Service Auditing" "Uncategorized OS Settings" "User Auditing"; do
+        [[ -n "${CP_TOTAL[$k]}" ]] || continue
+        if [[ -n "${CP_FAILS[$k]}" ]]; then printf "  ${RED}%-28s %s of %s FAIL${NC}\n" "$k" "${CP_FAILS[$k]}" "${CP_TOTAL[$k]}"
+        else printf "  ${GREEN}%-28s all %s OK${NC}\n" "$k" "${CP_TOTAL[$k]}"; fi
+    done
+    echo "  Forensic Questions           answer them yourself (menu 20 helps)"
     chown -R "$REAL_USER":"$REAL_USER" "$OUT" 2>/dev/null
     echo -e "\n${YELLOW}Manual to-do:${NC} review $LOG_DIR/{review_packages,other_media,suspicious_files,sensitive_text_files,apt_sources}.log and backdoor_report.txt;"
     echo "check Settings > Users, test a login (and sudo) before closing your session, and re-read the README for required services."
@@ -1968,7 +2092,7 @@ while true; do
    9) Prohibited software              19) Scoring verification
   10) Prohibited files / media         20) Forensics helper (read-only)
   21) Inventory logs (read-only)       22) CIS benchmark extras
-  23) Browser security policies
+  23) Browsers + LibreOffice security
   A) Run everything in recommended order
   Q) Quit
 MENU
