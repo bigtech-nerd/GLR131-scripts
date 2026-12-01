@@ -1,6 +1,6 @@
 #requires -RunAsAdministrator
 <#
-  CyberPatriot Windows Server 2022 hardening script - MENU DRIVEN, README DRIVEN (v2)
+  CP19 Windows Server 2022 hardening script - MENU DRIVEN, README DRIVEN (v2)
 
   HOW TO RUN
     1. Snapshot the VM if you can. Read the README and answer ALL forensics questions FIRST
@@ -9,7 +9,7 @@
     3. Allow scripts for this window only:
          Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
     4. Run it:
-         & "C:\CyberPatriot_Server2022.ps1"
+         & "C:\CP19_Server2022.ps1"
     5. Pick menu items one at a time, or A to run everything in the recommended order.
 
   Nothing is hardcoded to one practice image: you type the authorized users/admins from the README.
@@ -21,7 +21,7 @@
     users: unauthorized removed, admins fixed, insecure/blank passwords, guest disabled, password expires,
            new users, groups created/filled (e.g. "Exec SMB Users", Remote Desktop Users)
     account policy: min length 14 (CIS), complexity, history 24, max age 90, min age 1, no reversible
-           encryption, lockout threshold 5 (CIS max 5, CyberPatriot penalty below 5), duration/window 30
+           encryption, lockout threshold 5 (CIS max 5, CP19 penalty below 5), duration/window 30
     local policy: all auditing success+failure (Account Logon failure, Credential Validation, Security
            State Change, File Share), Everyone removed from "Access this computer from the network",
            take-ownership and other sensitive rights limited to Administrators, blank passwords console
@@ -139,7 +139,7 @@ function Get-SidName($sid) {
 
 function Move-ToQuarantine($path) {
     if (-not $path -or -not (Test-Path -LiteralPath $path)) { return }
-    if ($path -match '(?i)\\(CyberPatriot|CCS)\\' -or $path -match '(?i)ccs') { Warn "Skipping scoring-client path $path"; return }
+    if ($path -match '(?i)\\(CP19|CCS)\\' -or $path -match '(?i)ccs') { Warn "Skipping scoring-client path $path"; return }
     $dest = Join-Path $QDir (((Split-Path $path -Leaf) + '.' + (Get-Date).Ticks + '.quarantine'))
     try {
         Move-Item -LiteralPath $path -Destination $dest -Force -ErrorAction Stop
@@ -366,7 +366,7 @@ function Invoke-AccountPolicy {
         MaximumPasswordAge    = 90     # "A secure maximum password age exists"
         MinimumPasswordAge    = 1      # "A secure minimum password age exists"
         ClearTextPassword     = 0      # "Store passwords using reversible encryption [Disabled]"
-        LockoutBadCount       = 5      # "A secure lockout threshold exists": CIS wants <=5, CyberPatriot penalizes <5, so exactly 5
+        LockoutBadCount       = 5      # "A secure lockout threshold exists": CIS wants <=5, CP19 penalizes <5, so exactly 5
         LockoutDuration       = 30     # "A secure account lockout duration exists"
         ResetLockoutCount     = 30     # "A secure account lockout observation window exists"
         EnableGuestAccount    = 0
@@ -591,7 +591,7 @@ function Invoke-Services {
     Step 'SERVICES'
     Get-ServiceAnswers
     Get-Service | Where-Object Status -eq 'Running' | Sort-Object Name | Format-Table Name, DisplayName -AutoSize | Out-File (Join-Path $LogDir 'services_before.txt')
-    # Normally safe to disable on a CyberPatriot server unless the README needs them
+    # Normally safe to disable on a CP19 server unless the README needs them
     $off = [ordered]@{
         'simptcp'        = 'Simple TCP/IP Services'
         'RemoteRegistry' = 'Remote Registry'
@@ -1028,7 +1028,7 @@ function Invoke-CIS {
     Get-ServiceAnswers
     $role = 'MS'; if ($script:IsDC) { $role = 'DC' }
 
-    # --- 2.2 User Rights Assignment: CIS values for rights that do not break a CyberPatriot image ---
+    # --- 2.2 User Rights Assignment: CIS values for rights that do not break a CP19 image ---
     $L = Export-SecPolicy
     $rights = [ordered]@{
         SeTrustedCredManAccessPrivilege = ''                                   # 2.2.1  No One
@@ -1317,7 +1317,7 @@ while ($true) {
 }
 
 while ($true) {
-    Write-Host "`n============= CyberPatriot Windows Server 2022 =============" -ForegroundColor Cyan
+    Write-Host "`n============= CP19 Windows Server 2022 =============" -ForegroundColor Cyan
     Write-Host @'
    1) Users (unauthorized, admins, guest)    9) Services (Simple TCP/IP, RemoteRegistry...)
    2) Groups (create / add / remove)        10) Backdoors + persistence

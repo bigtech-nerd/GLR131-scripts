@@ -1,5 +1,5 @@
 #!/bin/bash
-# CyberPatriot Linux Mint 21 hardening script - MENU DRIVEN (rebuilt from the Debian 12 script)
+# CP19 Linux Mint 21 hardening script - MENU DRIVEN (rebuilt from the Debian 12 script)
 # Run as root:  sudo bash cp_mint21_harden.sh
 #
 # Deliberately NOT using "set -e": a grep with no match is normal here and
@@ -259,7 +259,7 @@ set_login_defs() { # set_login_defs KEY VALUE  (adds the key even if it was miss
     fi
 }
 
-# Writes an ACTIVE "key=value" line into /etc/sysctl.conf. The CyberPatriot answer key edits that file directly
+# Writes an ACTIVE "key=value" line into /etc/sysctl.conf. The CP19 answer key edits that file directly
 # (and it is read after /etc/sysctl.d), so the setting has to be there and agree with everything else.
 sysctl_conf_set() { # sysctl_conf_set key value
     local k="$1" v="$2" f=/etc/sysctl.conf kre
@@ -442,7 +442,7 @@ sec_users() {
     # --- Guest / autologin: LightDM, GDM3 and SDDM (Mint 21 uses LightDM + slick-greeter) ---
     if [[ -d /etc/lightdm ]] || isInstalled lightdm; then
         mkdir -p /etc/lightdm/lightdm.conf.d
-        cat > /etc/lightdm/lightdm.conf.d/50-cyberpatriot.conf <<'EOF'
+        cat > /etc/lightdm/lightdm.conf.d/50-CP19.conf <<'EOF'
 [Seat:*]
 allow-guest=false
 greeter-hide-users=true
@@ -451,7 +451,7 @@ EOF
         # /etc/lightdm/lightdm.conf and other drop-ins are read AFTER ours and can override it: fix them too
         local lc
         for lc in /etc/lightdm/lightdm.conf /etc/lightdm/lightdm.conf.d/*.conf; do
-            [[ -f "$lc" && "$lc" != *50-cyberpatriot.conf ]] || continue
+            [[ -f "$lc" && "$lc" != *50-CP19.conf ]] || continue
             backup_file "$lc"
             sed -i -E 's/^[[:space:]]*allow-guest[[:space:]]*=.*/allow-guest=false/; s/^[[:space:]]*(autologin-user(-timeout)?[[:space:]]*=.*)/# \1/' "$lc"
         done
@@ -783,7 +783,7 @@ sec_forensics() {
 
 sec_kernel() {
     printSection "KERNEL AND NETWORK"
-    cat > /etc/sysctl.d/99-cyberpatriot.conf <<'EOF'
+    cat > /etc/sysctl.d/99-CP19.conf <<'EOF'
 kernel.randomize_va_space = 2
 kernel.dmesg_restrict = 1
 kernel.kptr_restrict = 2
@@ -822,7 +822,7 @@ dev.tty.ldisc_autoload = 0
 net.ipv4.tcp_rfc1337 = 1
 EOF
     if yesno "Disable IPv6?"; then
-        printf 'net.ipv6.conf.all.disable_ipv6 = 1\nnet.ipv6.conf.default.disable_ipv6 = 1\n' >> /etc/sysctl.d/99-cyberpatriot.conf
+        printf 'net.ipv6.conf.all.disable_ipv6 = 1\nnet.ipv6.conf.default.disable_ipv6 = 1\n' >> /etc/sysctl.d/99-CP19.conf
     fi
     # /etc/sysctl.conf is read LAST by "sysctl --system" and is the file the answer key edits (tcp_syncookies,
     # ip_forward), so write every setting there too as key=value and comment out anything that contradicts it.
@@ -830,7 +830,7 @@ EOF
     while IFS='=' read -r k v; do
         k="${k//[[:space:]]/}"; v="${v//[[:space:]]/}"
         [[ -n "$k" ]] && sysctl_conf_set "$k" "$v"
-    done < /etc/sysctl.d/99-cyberpatriot.conf
+    done < /etc/sysctl.d/99-CP19.conf
     # glibc >= 2.35 no longer knows 'nospoof'; it only produces "bad command" warnings, so remove it.
     [[ -f /etc/host.conf ]] && sed -i '/^[[:space:]]*nospoof\b/d' /etc/host.conf
     sysctl --system >/dev/null 2>&1
@@ -1365,7 +1365,7 @@ sec_audit() {
     printSection "AUDITING AND LOGGING"
     aptq auditd audispd-plugins rsyslog
     mkdir -p /etc/audit/rules.d
-    cat > /etc/audit/rules.d/99-cyberpatriot.rules <<'EOF'
+    cat > /etc/audit/rules.d/99-CP19.rules <<'EOF'
 -w /etc/passwd -p wa -k identity
 -w /etc/group -p wa -k identity
 -w /etc/shadow -p wa -k identity
@@ -2027,7 +2027,7 @@ keepPkgsManual
 ask_required_pkgs
 
 while true; do
-    echo -e "\n${BLUE}============== CyberPatriot Linux Mint 21 ==============${NC}"
+    echo -e "\n${BLUE}============== CP19 Linux Mint 21 ==============${NC}"
     cat <<'MENU'
    1) Backups                          11) Updates + automatic updates
    2) APT sources / signature checks   12) Misc hardening (perms, banner, umask)

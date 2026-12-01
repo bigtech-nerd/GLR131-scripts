@@ -1,6 +1,6 @@
-# CyberPatriot Hardening Scripts
+# CP19 Hardening Scripts
 
-Menu-driven hardening scripts for CyberPatriot practice and competition images, built from the CP-18 and CP-19
+Menu-driven hardening scripts for CP19 practice and competition images, built from the CP-18 and CP-19
 answer keys and extended with CIS Level 1 benchmark items.
 
 | Script | Target | Run as |
@@ -8,8 +8,8 @@ answer keys and extended with CIS Level 1 benchmark items.
 | [`linux/cp_debian12_harden.sh`](linux/cp_debian12_harden.sh) | Debian 12 (bookworm) | `sudo bash cp_debian12_harden.sh` |
 | [`linux/cp_mint21_harden.sh`](linux/cp_mint21_harden.sh) | Linux Mint 21 (Ubuntu 22.04 base) | `sudo bash cp_mint21_harden.sh` |
 | [`linux/cp_ubuntu_harden.sh`](linux/cp_ubuntu_harden.sh) | Ubuntu 22.04 / 24.04 | `sudo bash cp_ubuntu_harden.sh` |
-| [`windows/CyberPatriot_Server2022.ps1`](windows/CyberPatriot_Server2022.ps1) | Windows Server 2022 | Administrator PowerShell (see below) |
-| [`windows/CyberPatriot_Windows11.ps1`](windows/CyberPatriot_Windows11.ps1) | Windows 11 (also Windows 10) | Administrator PowerShell (see below) |
+| [`windows/CP19_Server2022.ps1`](windows/CP19_Server2022.ps1) | Windows Server 2022 | Administrator PowerShell (see below) |
+| [`windows/CP19_Windows11.ps1`](windows/CP19_Windows11.ps1) | Windows 11 (also Windows 10) | Administrator PowerShell (see below) |
 
 ## Before you run anything
 
@@ -61,7 +61,7 @@ In an **Administrator** PowerShell window:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-& "C:\CyberPatriot_Server2022.ps1"     # or C:\CyberPatriot_Windows11.ps1
+& "C:\CP19_Server2022.ps1"     # or C:\CP19_Windows11.ps1
 ```
 
 Both have the same menu. Useful menu options:
@@ -87,7 +87,7 @@ and the SMB1 client change apply after a restart.
 
 * Minimum password length is **14** everywhere (CIS; the answer keys need 12 or more). A password that works with every script:
   14+ characters with upper, lower, digit and symbol, no dictionary words, no runs like `abcd`/`1234`, nothing repeated 4 times.
-* Lockout threshold on Windows is **5**. CIS wants 5 or fewer, and CyberPatriot penalizes anything below 5.
+* Lockout threshold on Windows is **5**. CIS wants 5 or fewer, and CP19 penalizes anything below 5.
 * SSH (Linux) and Remote Desktop (Server 2022) are **kept by default**, because removing a required one is a penalty.
   On Windows 11, Remote Desktop defaults to off.
 * Files inside kept shares and FTP folders are never deleted (deleting business files is a penalty).
@@ -105,4 +105,4 @@ and the SMB1 client change apply after a restart.
   persistence and the hosts file against planted examples. It produced zero errors, and PSScriptAnalyzer reports no findings.
   Neither has been run on a real Windows Server 2022 or Windows 11 machine yet, so try each on a training VM first.
 
-Use these only on CyberPatriot images or other systems you are authorized to administer.
+Use these only on CP19 images or other systems you are authorized to administer.
