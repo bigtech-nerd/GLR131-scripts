@@ -1,0 +1,1199 @@
+#requires -RunAsAdministrator
+<#
+  CyberPatriot Windows 11 hardening script - MENU DRIVEN, README DRIVEN
+
+  HOW TO RUN
+    1. Snapshot the VM if you can. Read the README and answer ALL forensics questions FIRST
+       (removing a backdoor, program or file can destroy the answer).
+    2. Start > type PowerShell > right-click Windows PowerShell > Run as administrator.
+    3. Allow scripts for this window only:
+         Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+    4. Run it:
+         & "C:\CyberPatriot_Windows11.ps1"
+    5. Pick menu items one at a time, or A to run everything in the recommended order.
+
+  Nothing is hardcoded to one practice image: you type the authorized users/admins from the README.
+  Every destructive step asks first. Suspicious executables are QUARANTINED (moved) to C:\CP_Quarantine,
+  never deleted outright. A log goes to C:\CP_Logs.
+
+  Scored items this covers (CP19 Windows 11 training keys, CP-18 Intro/Round 1/Round 2 Windows 11,
+  CP18 Windows 10 exhibition):
+    users: unauthorized removed, admins -> standard users, Guest disabled, blank passwords found and fixed
+           ("User ethan has a password"), insecure passwords, "password expires", new users, groups created
+           and filled (SpiderVerse, voyagers, Remote Desktop Users)
+    account policy: min length 14 (CIS), complexity, history 24, max age 90, min age 1, no reversible
+           encryption, lockout threshold 5 (CIS max 5, CyberPatriot penalty below 5), duration/window 30
+    local policy: all auditing success+failure (Credential Validation...), take-ownership and other rights
+           limited to Administrators (e.g. "darius can no longer take ownership"), blank passwords console
+           only, don't display last signed-in, Ctrl+Alt+Del required, UAC Admin Approval prompt, don't
+           enumerate admins on elevation, SMB client+server signing always, no anonymous SAM enumeration
+    defense: firewall on, Defender exclusions removed, SmartScreen warn/block (Explorer + Edge), AutoPlay off
+    remote access: Remote Desktop OFF unless the README needs it (then kept with NLA), Remote Assistance off
+    shares: hidden USERS$ and other unneeded shares removed after asking
+    services: Simple TCP/IP, Remote Registry, FTP, World Wide Web Publishing, Xbox, Telnet, SNMP...
+    updates: Windows Update automatic; winget upgrades (Notepad++, 7-Zip, LibreOffice, Firefox, Chrome)
+    software: Wireshark, Nmap, Burp Suite, Jellyfin, Python 3, WildTangent, WinDirStat, CCleaner, Cursor,
+           TicTacToe, BitTorrent... (each confirmed)
+    files: media (MP3...), exploit scripts (shellshock-exploit.py), plain-text passwords, tool archives
+    malware: listeners like nc.exe / mfc.exe (unsigned in System32) / tini.exe killed and quarantined;
+           odd services, scheduled tasks, Run keys, IFEO debuggers reported
+    CIS Windows 11 Enterprise L1 (menu 17): user rights, security options, firewall logging,
+           LLMNR/WDigest/SMB1 client off, LSA protection, AlwaysInstallElevated off, event log sizes,
+           Defender ASR rules, consumer features/Game DVR/Cortana off
+#>
+
+$ErrorActionPreference = 'Continue'
+$LogDir  = 'C:\CP_Logs'
+$QDir    = 'C:\CP_Quarantine'
+New-Item -ItemType Directory -Force -Path $LogDir, $QDir | Out-Null
+$Stamp   = Get-Date -Format 'yyyyMMdd_HHmmss'
+Start-Transcript -Path (Join-Path $LogDir "CP_Windows11_$Stamp.log") -Append | Out-Null
+
+$script:AuthUsers   = @()
+$script:AuthAdmins  = @()
+$script:UsersAsked  = $false
+$script:SvcAsked    = $false
+$script:KeepRDP     = $false     # Windows 11 keys score turning Remote Desktop OFF
+$script:KeepIIS     = $false
+$script:KeepFTP     = $false
+$script:KeepPrint   = $false
+$script:KeptShares  = @()      # paths of shares the README needs (files in them are never deleted)
+$script:NewUsers    = @()
+$script:IsDC        = ((Get-CimInstance Win32_OperatingSystem).ProductType -eq 2)
+$Me                 = $env:USERNAME
+
+# ------------------------------------------------------------ helpers
+function Step($m)  { Write-Host "`n======== $m ========" -ForegroundColor Cyan }
+function Ok($m)    { Write-Host "[+] $m" -ForegroundColor Green }
+function Warn($m)  { Write-Host "[!] $m" -ForegroundColor Yellow }
+function Err($m)   { Write-Host "[-] $m" -ForegroundColor Red }
+function Ask($q)   { $a = Read-Host "$q (yes/no)"; return ($a -match '^(y|yes)$') }
+function Split-List($s) { if ([string]::IsNullOrWhiteSpace($s)) { return @() }; return @($s -split '[\s,]+' | Where-Object { $_ }) }
+
+function Set-Reg {
+    param([string]$Path, [string]$Name, $Value, [string]$Type = 'DWord')
+    if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
+    New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
+}
+
+# Get-LocalGroupMember throws "Failed to compare two elements" when a group holds an orphaned SID
+# (very common after users are deleted), which would silently skip the whole admin audit. "net localgroup"
+# never fails that way, so members are read from it. Returns names as printed (user, or DOMAIN\user).
+function Get-GroupMemberNames([string]$Group) {
+    $out = net localgroup "$Group" 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $out) { return @() }
+    $start = $false; $names = @()
+    foreach ($l in $out) {
+        if ($l -match '^-{5,}') { $start = $true; continue }
+        if (-not $start) { continue }
+        if ($l -match '^The command completed' -or [string]::IsNullOrWhiteSpace($l)) { continue }
+        $names += $l.Trim()
+    }
+    return $names
+}
+function Remove-GroupMemberName([string]$Group, [string]$Name) {
+    net localgroup "$Group" "$Name" /delete 2>$null | Out-Null
+    return ($LASTEXITCODE -eq 0)
+}
+
+# "User X has a password": find enabled local accounts whose password is EMPTY. LogonUser with an empty password
+# either succeeds or fails with 1327 (ACCOUNT_RESTRICTION: right password, but blank passwords are console-only);
+# 1326 means the password is NOT blank. Each check is one failed logon at most, far below the lockout threshold.
+$script:BlankUsers = @()
+function Test-BlankPassword([string]$User) {
+    # Safety: never probe the signed-in user, and probe each account at most once per 30 minutes across runs,
+    # so repeated runs can never add up to the lockout threshold (5) and lock anyone out.
+    if ($User -eq $env:USERNAME) { return $false }
+    $stamp = Join-Path 'C:\CP_Logs' 'blankcheck.txt'
+    $recent = @{}
+    if (Test-Path $stamp) {
+        foreach ($l in Get-Content $stamp) { $p = $l -split '\|'; if ($p.Count -eq 2) { $recent[$p[0]] = [datetime]$p[1] } }
+    }
+    if ($recent.ContainsKey($User) -and ((Get-Date) - $recent[$User]).TotalMinutes -lt 30) { return $false }
+    $recent[$User] = Get-Date
+    ($recent.GetEnumerator() | ForEach-Object { "$($_.Key)|$($_.Value.ToString('o'))" }) | Set-Content $stamp
+    if (-not ('CP.Native' -as [type])) {
+        Add-Type -Namespace CP -Name Native -MemberDefinition @'
+[DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+public static extern bool LogonUser(string user, string domain, string password, int logonType, int provider, out IntPtr token);
+[DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+'@
+    }
+    $tok = [IntPtr]::Zero
+    $ok = [CP.Native]::LogonUser($User, '.', '', 2, 0, [ref]$tok)
+    $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    if ($ok) { [void][CP.Native]::CloseHandle($tok); return $true }
+    return ($err -eq 1327)
+}
+
+function Get-SidName($sid) {
+    $s = $sid.TrimStart('*')
+    try { return (New-Object Security.Principal.SecurityIdentifier($s)).Translate([Security.Principal.NTAccount]).Value }
+    catch { return $sid }
+}
+
+function Move-ToQuarantine($path) {
+    if (-not $path -or -not (Test-Path -LiteralPath $path)) { return }
+    if ($path -match '(?i)\\(CyberPatriot|CCS)\\' -or $path -match '(?i)ccs') { Warn "Skipping scoring-client path $path"; return }
+    $dest = Join-Path $QDir (((Split-Path $path -Leaf) + '.' + (Get-Date).Ticks + '.quarantine'))
+    try {
+        Move-Item -LiteralPath $path -Destination $dest -Force -ErrorAction Stop
+        Ok "Quarantined $path -> $dest"
+        Add-Content (Join-Path $LogDir 'quarantine.log') "$(Get-Date) $path -> $dest"
+    } catch { Err "Could not move $path ($($_.Exception.Message)). Delete it by hand after ending the process." }
+}
+
+# secedit INF helpers ------------------------------------------------
+function Export-SecPolicy {
+    $cfg = Join-Path $env:TEMP "cp_sec_$((Get-Date).Ticks).inf"
+    secedit /export /cfg $cfg /quiet | Out-Null
+    $list = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($l in (Get-Content $cfg)) { $list.Add($l) }
+    Remove-Item $cfg -Force -ErrorAction SilentlyContinue
+    return ,$list
+}
+function Get-InfValue($Lines, $Section, $Key) {
+    $sec = $Lines.IndexOf("[$Section]"); if ($sec -lt 0) { return $null }
+    for ($i = $sec + 1; $i -lt $Lines.Count -and $Lines[$i] -notmatch '^\['; $i++) {
+        if ($Lines[$i] -match "^\s*$([regex]::Escape($Key))\s*=\s*(.*)$") { return $Matches[1].Trim() }
+    }
+    return $null
+}
+function Set-InfValue($Lines, $Section, $Key, $Value) {
+    $sec = $Lines.IndexOf("[$Section]")
+    if ($sec -lt 0) { $Lines.Add("[$Section]"); $sec = $Lines.Count - 1 }
+    for ($i = $sec + 1; $i -lt $Lines.Count -and $Lines[$i] -notmatch '^\['; $i++) {
+        if ($Lines[$i] -match "^\s*$([regex]::Escape($Key))\s*=") { $Lines[$i] = "$Key = $Value"; return }
+    }
+    $Lines.Insert($sec + 1, "$Key = $Value")
+}
+function Import-SecPolicy($Lines, $Areas) {
+    $cfg = Join-Path $env:TEMP "cp_sec_in_$((Get-Date).Ticks).inf"
+    $db  = Join-Path $env:TEMP "cp_sec_$((Get-Date).Ticks).sdb"
+    $Lines | Set-Content -Path $cfg -Encoding Unicode
+    secedit /configure /db $db /cfg $cfg /areas $Areas /quiet | Out-Null
+    $rc = $LASTEXITCODE
+    Remove-Item $cfg, $db -Force -ErrorAction SilentlyContinue
+    if ($rc -eq 0) { Ok "secedit applied ($Areas)." } else { Warn "secedit returned $rc - check %windir%\security\logs\scesrv.log" }
+    gpupdate /target:computer /force | Out-Null
+}
+
+# ------------------------------------------------------------ README answers
+function Get-Users {
+    if ($script:UsersAsked) {
+        Write-Host "Standard users : $($script:AuthUsers -join ' ')"
+        Write-Host "Administrators : $($script:AuthAdmins -join ' ')"
+        if (-not (Ask 'Re-enter the lists?')) { return }
+    }
+    $script:AuthUsers  = @(Split-List (Read-Host 'Authorized STANDARD users from the README (space separated)'))
+    $script:AuthAdmins = @(Split-List (Read-Host 'Authorized ADMINISTRATORS from the README (include yourself and any admin you must create)'))
+    $script:UsersAsked = $true
+}
+
+function Get-ServiceAnswers {
+    if ($script:SvcAsked) { return }
+    Write-Host 'Answer from the README. On Windows 11 the keys usually score turning Remote Desktop OFF,' -ForegroundColor Yellow
+    Write-Host 'but one CP-18 round kept it (with NLA) because the README required it - follow the README.' -ForegroundColor Yellow
+    $a = Read-Host 'Does the README REQUIRE Remote Desktop? (yes/NO) [default no]'
+    $script:KeepRDP   = ($a -match '^(y|yes)$')
+    $script:KeepIIS   = Ask 'Keep IIS / World Wide Web Publishing (web server)?'
+    $script:KeepFTP   = Ask 'Keep FTP server?'
+    $a = Read-Host 'Keep printing (Print Spooler)? (YES/no) [default yes - a workstation usually prints]'
+    $script:KeepPrint = -not ($a -match '^(n|no)$')
+    $script:SvcAsked  = $true
+}
+
+# ------------------------------------------------------------ sections
+function Invoke-Forensics {
+    Step 'FORENSICS HELPER (read-only)'
+    Write-Host 'Listening TCP ports with the program behind them (answers "which port does bd.exe use"):' -ForegroundColor Yellow
+    Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Sort-Object LocalPort | ForEach-Object {
+        $p = Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue
+        '{0,-6} {1,-25} pid {2,-6} {3}' -f $_.LocalPort, $p.ProcessName, $_.OwningProcess, $p.Path
+    }
+    Write-Host "`nProcesses running from outside Windows / Program Files:" -ForegroundColor Yellow
+    Get-Process | Where-Object { $_.Path -and $_.Path -notmatch '(?i)^C:\\(Windows|Program Files|Program Files \(x86\))\\' } |
+        Select-Object ProcessName, Id, Path | Format-Table -AutoSize
+    Write-Host 'Shares:' -ForegroundColor Yellow
+    Get-SmbShare | Select-Object Name, Path, Description | Format-Table -AutoSize
+    $b = Read-Host 'Paste a base64 string to decode (blank = skip)'
+    if ($b) {
+        try { $t = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b.Trim())); Write-Host "base64 -> $t" } catch { Warn 'Not valid base64.' }
+    }
+    Write-Host 'Other tools: Task Manager > right-click process > Open file location; netstat -abn -p tcp; certutil -hashfile <file> SHA256'
+}
+
+function Invoke-Users {
+    Step 'USER AUDITING'
+    if ($script:IsDC) { Warn 'This is a DOMAIN CONTROLLER: local-user cmdlets do not apply. Use Active Directory Users and Computers for users/groups.'; return }
+    Get-Users
+    $all = @(@($script:AuthUsers) + @($script:AuthAdmins) | Where-Object { $_ })   # @() each: one name would otherwise be a string and "a"+"b" = "ab"
+    if ($all.Count -eq 0) { Warn 'No users entered - skipping.'; return }
+    $builtin = @('Administrator', 'Guest', 'DefaultAccount', 'WDAGUtilityAccount', 'krbtgt')
+
+    # Guest / DefaultAccount off ("The Guest account is not enabled")
+    foreach ($g in 'Guest', 'DefaultAccount') {
+        $u = Get-LocalUser -Name $g -ErrorAction SilentlyContinue
+        if ($u -and $u.Enabled) { Disable-LocalUser -Name $g; Ok "Disabled $g" }
+    }
+
+    # Create missing authorized users
+    foreach ($n in $all) {
+        if (-not (Get-LocalUser -Name $n -ErrorAction SilentlyContinue)) {
+            if (Ask "User $n is in the README but does not exist. Create it?") {
+                $pw = Read-Host "Password for new user $n (14+ chars, mixed)" -AsSecureString
+                New-LocalUser -Name $n -Password $pw -PasswordNeverExpires:$false | Out-Null
+                Add-LocalGroupMember -Group 'Users' -Member $n -ErrorAction SilentlyContinue
+                $script:NewUsers += $n; Ok "Created $n"
+            }
+        }
+    }
+
+    # Unauthorized users
+    foreach ($u in Get-LocalUser) {
+        if ($builtin -contains $u.Name -or $u.Name -eq $Me) { continue }
+        if ($all -notcontains $u.Name) {
+            Err "Unauthorized user: $($u.Name) (enabled=$($u.Enabled))"
+            if (Ask "Delete $($u.Name)?") { Remove-LocalUser -Name $u.Name; Ok "Removed $($u.Name)" }
+        }
+    }
+
+    # Administrators group
+    foreach ($n in $script:AuthAdmins) {
+        if (Get-LocalUser -Name $n -ErrorAction SilentlyContinue) {
+            Add-LocalGroupMember -Group 'Administrators' -Member $n -ErrorAction SilentlyContinue
+        }
+    }
+    foreach ($name in Get-GroupMemberNames 'Administrators') {
+        $short = ($name -split '\\')[-1]
+        if ($short -eq 'Administrator' -or $short -eq $Me -or $script:AuthAdmins -contains $short) { continue }
+        if ($short -match '^(Domain Admins|Enterprise Admins)$') { continue }
+        if ($name -match '^S-1-5-21-') {               # orphaned SID of a deleted account
+            if (Remove-GroupMemberName 'Administrators' $name) { Ok "Removed orphaned SID $name from Administrators" }
+            continue
+        }
+        if (Remove-GroupMemberName 'Administrators' $name) { Ok "$name removed from Administrators (not an admin in the README)" }
+        else { Err "Could not remove $name from Administrators - do it in lusrmgr.msc" }
+    }
+    # Other privileged groups standard users should not be in
+    foreach ($grp in 'Backup Operators', 'Power Users', 'Hyper-V Administrators', 'Network Configuration Operators', 'Remote Management Users', 'Event Log Readers') {
+        foreach ($name in Get-GroupMemberNames $grp) {
+            $short = ($name -split '\\')[-1]
+            if ($script:AuthAdmins -contains $short) { continue }
+            if (Ask "$name is in '$grp'. Remove (no if the README wants it there)?") {
+                if (Remove-GroupMemberName $grp $name) { Ok "Removed $name from $grp" }
+            }
+        }
+    }
+
+    # Password settings on every authorized account ("User X password expires", "User X has a password")
+    foreach ($n in $all) {
+        $u = Get-LocalUser -Name $n -ErrorAction SilentlyContinue
+        if (-not $u) { continue }
+        Set-LocalUser -Name $n -PasswordNeverExpires $false -ErrorAction SilentlyContinue
+        net user $n /passwordreq:yes /passwordchg:yes | Out-Null
+        if (-not $u.Enabled -and (Ask "$n is authorized but DISABLED. Enable it?")) { Enable-LocalUser -Name $n }
+    }
+    # Accounts with an EMPTY password (scored as "User X has a password")
+    foreach ($u in Get-LocalUser | Where-Object { $_.Enabled -and $builtin -notcontains $_.Name }) {
+        if (Test-BlankPassword $u.Name) {
+            Err "$($u.Name) has a BLANK password."
+            $script:BlankUsers += $u.Name
+            if ($u.Name -eq $Me) { Warn 'That is you - set your own password in Settings, and remember it.'; continue }
+            $pw = Read-Host "New password for $($u.Name) (14+ chars, mixed)" -AsSecureString
+            try { Set-LocalUser -Name $u.Name -Password $pw -ErrorAction Stop; Ok "Password set for $($u.Name)" } catch { Err "$($u.Name): $($_.Exception.Message)" }
+        }
+    }
+    Get-LocalUser | Select-Object Name, Enabled, PasswordRequired, PasswordExpires, PasswordLastSet, LastLogon |
+        Format-Table -AutoSize | Out-String | Tee-Object (Join-Path $LogDir 'users.txt')
+    Write-Host "Administrators: $((Get-GroupMemberNames 'Administrators') -join ', ')"
+}
+
+function Invoke-Passwords {
+    Step 'SET PASSWORDS'
+    if ($script:IsDC) { Warn 'Domain controller: reset passwords in AD Users and Computers.'; return }
+    Get-Users
+    $all = @(@($script:AuthUsers) + @($script:AuthAdmins) | Where-Object { $_ -and $_ -ne $Me })
+    Write-Host "Authorized users (not you): $($all -join ' ')"
+    $t = Read-Host "Reset which? (blank = ALL of them, 'skip' = none, or names)"
+    if ($t -eq 'skip') { return }
+    $targets = @(Split-List $t); if ($targets.Count -eq 0) { $targets = @($all) }
+    $pw = Read-Host 'New password for those users (14+ chars, upper/lower/digit/symbol)' -AsSecureString
+    foreach ($n in $targets) {
+        try { Set-LocalUser -Name $n -Password $pw -ErrorAction Stop; Ok "Password set: $n" } catch { Err "$n : $($_.Exception.Message)" }
+    }
+    Warn 'Your own password was not changed. Change it yourself only if the README asks (and remember it).'
+    foreach ($n in $script:NewUsers) { net user $n /logonpasswordchg:yes | Out-Null; Ok "$n must change password at next logon" }
+}
+
+function Invoke-Groups {
+    Step 'GROUPS (README: "create group X", "add users to X", Remote Desktop Users...)'
+    if ($script:IsDC) { Warn 'Domain controller: manage groups in AD Users and Computers.'; return }
+    while ($true) {
+        $g = Read-Host 'Group name (blank = done)'
+        if (-not $g) { break }
+        if (-not (Get-LocalGroup -Name $g -ErrorAction SilentlyContinue)) {
+            if (-not (Ask "Group '$g' does not exist. Create it?")) { continue }
+            New-LocalGroup -Name $g | Out-Null; Ok "Created group $g"
+        }
+        Write-Host "Members now: $((Get-GroupMemberNames $g) -join ', ')"
+        foreach ($m in Split-List (Read-Host "Users to ADD to $g (blank = none)")) {
+            try { Add-LocalGroupMember -Group $g -Member $m -ErrorAction Stop; Ok "Added $m to $g" } catch { Warn "$m : $($_.Exception.Message)" }
+        }
+        foreach ($m in Split-List (Read-Host "Users to REMOVE from $g (blank = none)")) {
+            try { Remove-LocalGroupMember -Group $g -Member $m -ErrorAction Stop; Ok "Removed $m from $g" } catch { Warn "$m : $($_.Exception.Message)" }
+        }
+    }
+}
+
+function Invoke-AccountPolicy {
+    Step 'ACCOUNT POLICY (password + lockout)'
+    if ($script:IsDC) { Warn 'Domain controller: these values only stick if set in the Default Domain Policy GPO (gpmc.msc). Applying locally anyway.' }
+    $L = Export-SecPolicy
+    $sa = [ordered]@{
+        MinimumPasswordLength = 14     # "A secure minimum password length is required" (CIS 1.1.4: 14)
+        PasswordComplexity    = 1      # "Passwords must meet complexity requirements"
+        PasswordHistorySize   = 24     # "A sufficient password history is being kept"
+        MaximumPasswordAge    = 90     # "A secure maximum password age exists"
+        MinimumPasswordAge    = 1      # "A secure minimum password age exists"
+        ClearTextPassword     = 0      # "Store passwords using reversible encryption [Disabled]"
+        LockoutBadCount       = 5      # "A secure lockout threshold exists": CIS wants <=5, CyberPatriot penalizes <5, so exactly 5
+        LockoutDuration       = 30     # "A secure account lockout duration exists"
+        ResetLockoutCount     = 30     # "A secure account lockout observation window exists"
+        EnableGuestAccount    = 0
+        LSAAnonymousNameLookup = 0
+        AllowAdministratorLockout = 1  # CIS 1.2.3
+        ForceLogoffWhenHourExpire = 1  # CIS 2.3.11.6
+    }
+    foreach ($k in $sa.Keys) { Set-InfValue $L 'System Access' $k $sa[$k] }
+    Import-SecPolicy $L 'SECURITYPOLICY'
+    net accounts | Out-String | Tee-Object (Join-Path $LogDir 'net_accounts.txt')
+}
+
+function Invoke-LocalPolicy {
+    Step 'LOCAL POLICY: AUDITING'
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'SCENoApplyLegacyAuditPolicy' 1   # subcategory settings win
+    auditpol /set /category:* /success:enable /failure:enable | Out-Null
+    auditpol /get /category:* | Out-File (Join-Path $LogDir 'auditpol.txt')
+    Ok 'All audit categories set to Success and Failure (covers Account Logon, Credential Validation, Security State Change, File Share).'
+
+    Step 'LOCAL POLICY: USER RIGHTS'
+    $L = Export-SecPolicy
+    $bad = '^\*?(S-1-1-0|S-1-5-7|S-1-5-32-546)$'                     # Everyone, Anonymous, Guests
+    # "Everyone may not access this computer from the network"
+    $cur = Get-InfValue $L 'Privilege Rights' 'SeNetworkLogonRight'
+    $keep = @(); if ($cur) { $keep = @($cur -split ',' | Where-Object { $_ -and $_ -notmatch $bad }) }
+    if ($keep.Count -eq 0) { $keep = @('*S-1-5-32-544', '*S-1-5-11') }
+    Set-InfValue $L 'Privilege Rights' 'SeNetworkLogonRight' ($keep -join ',')
+    Ok "Access this computer from the network: $(($keep | ForEach-Object { Get-SidName $_ }) -join ', ')"
+    # Deny network / RDP logon to Guests
+    foreach ($r in 'SeDenyNetworkLogonRight', 'SeDenyInteractiveLogonRight', 'SeDenyRemoteInteractiveLogonRight') {
+        $c = Get-InfValue $L 'Privilege Rights' $r
+        $set = @(); if ($c) { $set = @($c -split ',' | Where-Object { $_ }) }
+        if ($set -notcontains '*S-1-5-32-546') { $set += '*S-1-5-32-546' }
+        Set-InfValue $L 'Privilege Rights' $r ($set -join ',')
+    }
+    # Sensitive rights: only built-in admin/service principals (e.g. "User darius can no longer take ownership of files")
+    $sensitive = 'SeTakeOwnershipPrivilege', 'SeDebugPrivilege', 'SeLoadDriverPrivilege', 'SeTcbPrivilege', 'SeCreateTokenPrivilege',
+                 'SeTrustedCredManAccessPrivilege', 'SeBackupPrivilege', 'SeRestorePrivilege', 'SeSecurityPrivilege',
+                 'SeSystemEnvironmentPrivilege', 'SeRemoteShutdownPrivilege', 'SeManageVolumePrivilege', 'SeCreateSymbolicLinkPrivilege',
+                 'SeEnableDelegationPrivilege', 'SeSyncAgentPrivilege', 'SeLockMemoryPrivilege', 'SeCreatePermanentPrivilege'
+    $okSid = '^\*S-1-5-(32-544|32-551|32-549|32-550|32-548|18|19|20|80-.*|83-0|90-.*)$'
+    foreach ($r in $sensitive) {
+        $c = Get-InfValue $L 'Privilege Rights' $r
+        if (-not $c) { continue }
+        $items = @($c -split ',' | Where-Object { $_ })
+        $drop  = @($items | Where-Object { $_ -notmatch $okSid })
+        if ($drop.Count -gt 0) {
+            Warn "$r is granted to: $(($drop | ForEach-Object { Get-SidName $_ }) -join ', ')"
+            if (Ask "Remove those from $r?") {
+                $left = @($items | Where-Object { $_ -match $okSid })
+                Set-InfValue $L 'Privilege Rights' $r ($left -join ',')
+                Ok "$r now: $(($left | ForEach-Object { Get-SidName $_ }) -join ', ')"
+            }
+        }
+    }
+    # Report anything else granted to a single user account
+    $sec = $L.IndexOf('[Privilege Rights]')
+    for ($i = $sec + 1; $i -lt $L.Count -and $L[$i] -notmatch '^\['; $i++) {
+        if ($L[$i] -match '^(\w+)\s*=\s*(.*)$' -and $Matches[2] -match '\*S-1-5-21-') {
+            Warn "Review: $($Matches[1]) includes a specific account: $(($Matches[2] -split ',' | ForEach-Object { Get-SidName $_ }) -join ', ')"
+        }
+    }
+    Import-SecPolicy $L 'USER_RIGHTS'
+
+    Step 'LOCAL POLICY: SECURITY OPTIONS'
+    $lsa = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
+    Set-Reg $lsa 'LimitBlankPasswordUse' 1          # Limit local use of blank passwords to console only
+    Set-Reg $lsa 'RestrictAnonymousSAM' 1           # Do not allow anonymous enumeration of SAM accounts
+    Set-Reg $lsa 'RestrictAnonymous' 1              # ...and shares
+    Set-Reg $lsa 'EveryoneIncludesAnonymous' 0
+    Set-Reg $lsa 'NoLMHash' 1
+    Set-Reg $lsa 'LmCompatibilityLevel' 5           # NTLMv2 only
+    Set-Reg $lsa 'DisableDomainCreds' 1             # CIS 2.3.10.4: do not store network credentials
+    $srv = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters'
+    Set-Reg $srv 'RequireSecuritySignature' 1       # Microsoft network server: Digitally sign communications (always)
+    Set-Reg $srv 'EnableSecuritySignature' 1
+    Set-Reg $srv 'RestrictNullSessAccess' 1
+    Set-Reg $srv 'SMB1' 0
+    $wks = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters'
+    Set-Reg $wks 'RequireSecuritySignature' 1       # Microsoft network client: Digitally sign communications (always)
+    Set-Reg $wks 'EnableSecuritySignature' 1
+    Set-Reg $wks 'EnablePlainTextPassword' 0
+    $sys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    Set-Reg $sys 'DontDisplayLastUserName' 1        # Interactive logon: Don't display last signed-in
+    Set-Reg $sys 'DisableCAD' 0                     # "Do not require CTRL+ALT+DEL" = Disabled
+    Set-Reg $sys 'EnableLUA' 1                      # UAC on
+    Set-Reg $sys 'ConsentPromptBehaviorAdmin' 2     # Prompt for consent on the secure desktop (Admin Approval Mode)
+    Set-Reg $sys 'ConsentPromptBehaviorUser' 0      # CIS 2.3.17.3: standard users - automatically deny elevation
+    Set-Reg $sys 'PromptOnSecureDesktop' 1
+    Set-Reg $sys 'FilterAdministratorToken' 1
+    Set-Reg $sys 'EnableInstallerDetection' 1
+    Set-Reg $sys 'InactivityTimeoutSecs' 900
+    Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\CredUI' 'EnumerateAdministrators' 0   # Enumerate admins on elevation = Disabled
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' 'ProtectionMode' 1
+    Ok 'Security options set (blank passwords console-only, no anonymous SAM, SMB signing always, UAC, CAD, last user hidden).'
+}
+
+function Invoke-Defense {
+    Step 'FIREWALL'
+    Set-NetFirewallProfile -Profile Domain, Private, Public -Enabled True -DefaultOutboundAction Allow -LogBlocked True
+    Get-NetFirewallProfile | Select-Object Name, Enabled, DefaultInboundAction | Format-Table -AutoSize
+    Ok 'Windows Firewall enabled on all profiles.'
+
+    Step 'MICROSOFT DEFENDER'
+    try {
+        $mp = Get-MpPreference -ErrorAction Stop
+        foreach ($pair in @(@('ExclusionExtension', $mp.ExclusionExtension), @('ExclusionPath', $mp.ExclusionPath), @('ExclusionProcess', $mp.ExclusionProcess), @('ExclusionIpAddress', $mp.ExclusionIpAddress))) {
+            $kind = $pair[0]; $vals = @($pair[1] | Where-Object { $_ -and $_ -notmatch '^N/A' })
+            foreach ($v in $vals) {
+                Warn "Defender $kind exclusion: $v"
+                if (Ask "Remove this exclusion?") { $h = @{ $kind = $v }; Remove-MpPreference @h; Ok "Removed $kind $v" }
+            }
+        }
+        Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false -DisableIOAVProtection $false `
+                         -DisableScriptScanning $false -PUAProtection Enabled -MAPSReporting Advanced -SubmitSamplesConsent SendSafeSamples -ErrorAction SilentlyContinue
+        Ok 'Defender real-time, behavior, script scanning and PUA protection on.'
+    } catch { Warn 'Defender cmdlets not available (feature removed?). Check Windows Security by hand.' }
+    # Group-policy exclusions ("Extension Exclusions" in gpedit) and policies that turn Defender off
+    $pol = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender'
+    foreach ($sub in 'Exclusions\Extensions', 'Exclusions\Paths', 'Exclusions\Processes') {
+        $p = Join-Path $pol $sub
+        if (Test-Path $p) {
+            $props = (Get-Item $p).Property
+            if ($props) { Warn "GPO Defender $sub : $($props -join ', ')"; if (Ask "Clear GPO $sub?") { Remove-Item $p -Recurse -Force; Ok "Cleared $sub" } }
+        }
+    }
+    if (Test-Path $pol) {
+        foreach ($n in 'DisableAntiSpyware', 'DisableAntiVirus') { Remove-ItemProperty -Path $pol -Name $n -ErrorAction SilentlyContinue }
+        Remove-ItemProperty -Path "$pol\Real-Time Protection" -Name 'DisableRealtimeMonitoring' -ErrorAction SilentlyContinue
+    }
+
+    Step 'SMARTSCREEN / AUTOPLAY / SMB1 / REMOTE ASSISTANCE'
+    Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' 'EnableSmartScreen' 1
+    Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' 'ShellSmartScreenLevel' 'Block' 'String'
+    Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' 'SmartScreenEnabled' 'RequireAdmin' 'String'
+    Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'NoDriveTypeAutoRun' 255
+    Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'NoAutorun' 1
+    Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer' 'NoAutoplayfornonVolume' 1
+    Set-SmbServerConfiguration -EnableSMB1Protocol $false -RequireSecuritySignature $true -EnableSecuritySignature $true -Force -ErrorAction SilentlyContinue
+    Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -NoRestart -ErrorAction SilentlyContinue | Out-Null
+    if (Get-Command Uninstall-WindowsFeature -ErrorAction SilentlyContinue) { Uninstall-WindowsFeature FS-SMB1 -ErrorAction SilentlyContinue | Out-Null }
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance' 'fAllowToGetHelp' 0
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance' 'fAllowFullControl' 0
+    Ok 'SmartScreen (block), AutoPlay off, SMB1 off, Remote Assistance off.'
+}
+
+function Invoke-RDP {
+    Step 'REMOTE DESKTOP'
+    Get-ServiceAnswers
+    $ts = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+    if ($script:KeepRDP) {
+        Set-Reg $ts 'fDenyTSConnections' 0
+        Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' 'fDenyTSConnections' 0
+        Set-Reg "$ts\WinStations\RDP-Tcp" 'UserAuthentication' 1      # Network Level Authentication
+        Set-Reg "$ts\WinStations\RDP-Tcp" 'SecurityLayer' 2            # TLS
+        Set-Reg "$ts\WinStations\RDP-Tcp" 'MinEncryptionLevel' 3       # High
+        Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' 'fPromptForPassword' 1
+        Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' 'fDisableCdm' 1
+        Set-Service TermService -StartupType Automatic -ErrorAction SilentlyContinue; Start-Service TermService -ErrorAction SilentlyContinue
+        Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue
+        Ok 'RDP kept: NLA on, TLS, high encryption, firewall rule enabled.'
+        Write-Host "Remote Desktop Users: $((Get-GroupMemberNames 'Remote Desktop Users') -join ', ')"
+        Warn 'If the README lists who may use RDP, fix "Remote Desktop Users" with the Groups menu item.'
+    } else {
+        Set-Reg $ts 'fDenyTSConnections' 1
+        # The CP19 key uses the policy "Allow users to connect remotely by using Remote Desktop Services = Disabled"
+        Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' 'fDenyTSConnections' 1
+        Disable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue
+        Stop-Service TermService -Force -ErrorAction SilentlyContinue; Set-Service TermService -StartupType Disabled -ErrorAction SilentlyContinue
+        Ok 'Remote Desktop turned off ("Remote desktop sharing is turned off").'
+    }
+}
+
+function Invoke-Shares {
+    Step 'FILE SHARES'
+    $default = '^(ADMIN\$|IPC\$|[A-Z]\$|print\$|NETLOGON|SYSVOL)$'
+    $shares = Get-SmbShare | Where-Object { $_.Name -notmatch $default -or ($_.Name -match '^[A-Z]\$$' -and $_.Special -eq $false) }
+    $script:KeptShares = @()
+    foreach ($s in $shares) {
+        Write-Host "`nShare '$($s.Name)' -> $($s.Path)  ($($s.Description))" -ForegroundColor Yellow
+        Get-SmbShareAccess -Name $s.Name | Format-Table AccountName, AccessControlType, AccessRight -AutoSize
+        $driveRoot = $s.Path -match '^[A-Za-z]:\\?$'
+        if ($driveRoot) { Warn 'This shares a WHOLE DRIVE.' }
+        $q = "Is '$($s.Name)' REQUIRED by the README? (no = remove the share; files are NOT deleted)"
+        if (Ask $q) {
+            $script:KeptShares += $s.Path
+            $ev = Get-SmbShareAccess -Name $s.Name | Where-Object { $_.AccountName -match '^(Everyone|.*\\Guest|.*ANONYMOUS LOGON)$' }
+            if ($ev -and (Ask "Remove Everyone/Guest/Anonymous from '$($s.Name)' share permissions? (grant the right group first if needed)")) {
+                $g = Read-Host "Group/user to give access instead (e.g. 'Exec SMB Users', blank = none)"
+                if ($g) {
+                    $r = Read-Host 'Right for it: Full / Change / Read [Change]'; if (-not $r) { $r = 'Change' }
+                    Grant-SmbShareAccess -Name $s.Name -AccountName $g -AccessRight $r -Force | Out-Null
+                }
+                foreach ($e in $ev) { Revoke-SmbShareAccess -Name $s.Name -AccountName $e.AccountName -Force | Out-Null }
+                Ok "Share permissions on $($s.Name) updated."
+            }
+        } else {
+            Remove-SmbShare -Name $s.Name -Force; Ok "Stopped sharing $($s.Name) (folder left in place)."
+        }
+    }
+    Get-SmbShare | Format-Table Name, Path -AutoSize
+}
+
+function New-RequiredShare {
+    Step 'CREATE A SHARE (README: "create share X for group Y")'
+    $name = Read-Host 'Share name (blank = cancel)'; if (-not $name) { return }
+    $path = Read-Host 'Folder path (e.g. C:\Exec)'
+    if (-not (Test-Path $path)) { New-Item -ItemType Directory -Path $path -Force | Out-Null; Ok "Created $path" }
+    $grp  = Read-Host 'Group/user that gets access (e.g. Exec SMB Users)'
+    $r    = Read-Host 'Share right: Full / Change / Read [Change]'; if (-not $r) { $r = 'Change' }
+    try {
+        New-SmbShare -Name $name -Path $path -FullAccess 'Administrators' -ErrorAction Stop | Out-Null
+        if ($grp) { Grant-SmbShareAccess -Name $name -AccountName $grp -AccessRight $r -Force | Out-Null }
+        Revoke-SmbShareAccess -Name $name -AccountName 'Everyone' -Force -ErrorAction SilentlyContinue | Out-Null
+        Ok "Share $name created."
+    } catch { Err $_.Exception.Message }
+    if ($grp -and (Ask "Also set NTFS permissions on $path (Administrators+SYSTEM full, $grp modify, inheritance off)?")) {
+        icacls $path /inheritance:r /grant:r 'Administrators:(OI)(CI)F' 'SYSTEM:(OI)(CI)F' "${grp}:(OI)(CI)M" | Out-Null
+        Ok 'NTFS permissions set.'
+    }
+    Get-SmbShareAccess -Name $name | Format-Table -AutoSize
+}
+
+function Invoke-Services {
+    Step 'SERVICES'
+    Get-ServiceAnswers
+    Get-Service | Where-Object Status -eq 'Running' | Sort-Object Name | Format-Table Name, DisplayName -AutoSize | Out-File (Join-Path $LogDir 'services_before.txt')
+    # Normally safe to disable on a CyberPatriot server unless the README needs them
+    $off = [ordered]@{
+        'simptcp'        = 'Simple TCP/IP Services'
+        'RemoteRegistry' = 'Remote Registry'
+        'SMTPSVC'        = 'Simple Mail Transfer Protocol (SMTP)'
+        'TlntSvr'        = 'Telnet'
+        'SNMP'           = 'SNMP Service'
+        'SNMPTRAP'       = 'SNMP Trap'
+        'SSDPSRV'        = 'SSDP Discovery'
+        'upnphost'       = 'UPnP Device Host'
+        'Browser'        = 'Computer Browser'
+        'RemoteAccess'   = 'Routing and Remote Access'
+        'SharedAccess'   = 'Internet Connection Sharing'
+        'Fax'            = 'Fax'
+        'lltdsvc'        = 'Link-Layer Topology Discovery Mapper'
+        'WMSvc'          = 'Web Management Service'
+        'XblGameSave'    = 'Xbox Live Game Save'
+        'XboxNetApiSvc'  = 'Xbox Live Networking'
+        'icssvc'         = 'Windows Mobile Hotspot'
+        'WinRM'          = 'Windows Remote Management (only if README does not need remote PowerShell)'
+        'XblAuthManager' = 'Xbox Live Auth Manager'
+        'XboxGipSvc'     = 'Xbox Accessory Management'
+        'irmon'          = 'Infrared monitor'
+        'RpcLocator'     = 'Remote Procedure Call Locator'
+        'WMPNetworkSvc'  = 'Windows Media Player Network Sharing'
+        'sacsvr'         = 'Special Administration Console Helper'
+        'sshd'           = 'OpenSSH Server (only if the README does not need SSH)'
+        'TermService'    = 'Remote Desktop Services'
+    }
+    if (-not $script:KeepFTP)   { $off['FTPSVC'] = 'Microsoft FTP Service'; $off['MSFTPSVC'] = 'FTP Publishing' }
+    if (-not $script:KeepIIS)   { $off['W3SVC'] = 'World Wide Web Publishing'; $off['WAS'] = 'Windows Process Activation'; $off['IISADMIN'] = 'IIS Admin' }
+    if (-not $script:KeepPrint) { $off['Spooler'] = 'Print Spooler' }
+    if ($script:KeepRDP) { $off.Remove('TermService') }
+    foreach ($n in $off.Keys) {
+        $s = Get-Service -Name $n -ErrorAction SilentlyContinue
+        if (-not $s) { continue }
+        if ($s.Status -eq 'Running' -or $s.StartType -ne 'Disabled') {
+            $auto = @('simptcp', 'RemoteRegistry', 'TlntSvr', 'SMTPSVC', 'SSDPSRV', 'upnphost', 'Fax', 'SNMP', 'SNMPTRAP', 'XblAuthManager', 'XblGameSave', 'XboxGipSvc', 'XboxNetApiSvc') -contains $n
+            if ($auto -or (Ask "$($off[$n]) ($n) is $($s.Status)/$($s.StartType). Stop and disable it?")) {
+                Stop-Service -Name $n -Force -ErrorAction SilentlyContinue
+                Set-Service -Name $n -StartupType Disabled -ErrorAction SilentlyContinue
+                Ok "Stopped and disabled: $($off[$n])"
+            }
+        }
+    }
+    # Services that must stay on
+    foreach ($n in 'wuauserv', 'WinDefend', 'mpssvc', 'EventLog', 'BFE') {
+        $s = Get-Service -Name $n -ErrorAction SilentlyContinue
+        if ($s -and $s.StartType -eq 'Disabled') { Set-Service $n -StartupType Automatic -ErrorAction SilentlyContinue; Start-Service $n -ErrorAction SilentlyContinue; Ok "Re-enabled $n" }
+    }
+    if ($script:KeepFTP) { Warn 'FTP kept: in IIS Manager require SSL, disable anonymous auth, and do not delete files in the FTP root.' }
+    if ($script:KeepIIS) { Warn 'IIS kept: disable directory browsing and remove default/sample sites by hand.' }
+}
+
+function Invoke-Updates {
+    Step 'WINDOWS UPDATE'
+    $au = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+    Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' -Name 'DisableWindowsUpdateAccess', 'WUServer', 'WUStatusServer', 'DoNotConnectToWindowsUpdateInternetLocations' -ErrorAction SilentlyContinue
+    Set-Reg $au 'NoAutoUpdate' 0                 # "Windows automatically checks for updates"
+    Set-Reg $au 'AUOptions' 4                    # auto download and schedule install
+    Set-Reg $au 'ScheduledInstallDay' 0
+    Set-Reg $au 'ScheduledInstallTime' 3
+    Set-Reg $au 'UseWUServer' 0
+    Set-Service wuauserv -StartupType Manual -ErrorAction SilentlyContinue; Start-Service wuauserv -ErrorAction SilentlyContinue
+    Set-Service UsoSvc -StartupType Automatic -ErrorAction SilentlyContinue; Start-Service UsoSvc -ErrorAction SilentlyContinue
+    UsoClient StartInteractiveScan 2>$null
+    Ok 'Automatic updates on; scan started. Finish in Settings > Windows Update (install everything, reboot).'
+    Start-Process 'ms-settings:windowsupdate' -ErrorAction SilentlyContinue
+
+    Step 'APPLICATION VERSIONS (update the ones the README/key care about)'
+    $apps = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -match '(?i)chrome|firefox|notepad\+\+|7-zip|libreoffice|thunderbird|wireshark|vlc|putty|filezilla|adobe|java|python' } |
+        Select-Object DisplayName, DisplayVersion, InstallLocation
+    $apps | Format-Table -AutoSize
+    Warn 'Update these IN PLACE (default install location - moving them is a penalty): Chrome = chrome://settings/help, Firefox = Help > About,'
+    Warn 'Notepad++ = ? > Update Notepad++ (or the installer from notepad-plus-plus.org), 7-Zip/LibreOffice = official installer over the top.'
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        Write-Host "`nwinget sees these upgrades:" -ForegroundColor Yellow
+        winget upgrade --accept-source-agreements 2>$null | Select-Object -First 40
+        if (Ask 'Upgrade the common scored apps now (Notepad++, 7-Zip, LibreOffice, Firefox, Chrome, Thunderbird) in place?') {
+            foreach ($id in 'Notepad++.Notepad++', '7zip.7zip', 'TheDocumentFoundation.LibreOffice', 'Mozilla.Firefox', 'Google.Chrome', 'Mozilla.Thunderbird') {
+                winget upgrade --id $id --exact --silent --accept-source-agreements --accept-package-agreements 2>$null | Out-Null
+                Ok "winget upgrade $id (exit $LASTEXITCODE)"
+            }
+        }
+        if (Ask 'Also run "winget upgrade --all"?') { winget upgrade --all --silent --accept-source-agreements --accept-package-agreements }
+    } else { Warn 'winget not found - update apps from their own Help/About menus.' }
+}
+
+$ProhibitedRx = '(?i)wireshark|npcap|winpcap|ccleaner|bittorrent|utorrent|qbittorrent|vuze|frostwire|limewire|tightvnc|realvnc|ultravnc|tigervnc|' +
+                'windirstat|wildtangent|burp ?suite|jellyfin|\bnmap\b|zenmap|angry ?ip|\bcain\b|john the ripper|hashcat|ophcrack|l0phtcrack|brutus|' +
+                '\bthc-hydra\b|\bhydra\b|metasploit|netbus|subseven|\btini\b|goose|\bcursor\b|tic ?tac ?toe|\bsteam\b|epic games|minecraft|roblox|' +
+                'solitaire|candy ?crush|teamviewer|anydesk|ammyy|radmin|logmein|keylogger|revo uninstaller|advanced systemcare|driver booster|' +
+                'iobit|mcafee webadvisor|tor browser|shareit|kazaa|\bemule\b|nicehash|\bxmrig\b|' +
+                '\bpython ?3|^python \d|python launcher|shellshock|\bnetcat\b|\bncat\b|zangband|minesweeper|' +
+                'spotify|discord|itunes|vlc media|kodi|plex|popcorn|tixati|deluge|transmission'
+function Invoke-Software {
+    Step 'PROHIBITED SOFTWARE'
+    if ([string]::IsNullOrWhiteSpace($ProhibitedRx)) { Err 'Internal error: prohibited-software list is empty (an empty pattern matches EVERYTHING). Aborting this step.'; return }
+    $keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+            'Registry::HKEY_USERS\*\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    # SystemComponent=1 entries are hidden MSI sub-parts (e.g. 10+ "Python 3.x ..." pieces) - uninstall the parent product instead
+    $found = Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and $_.SystemComponent -ne 1 -and $_.DisplayName -match $ProhibitedRx }
+    foreach ($a in $found) {
+        Write-Host "`n$($a.DisplayName) $($a.DisplayVersion)  [$($a.InstallLocation)]" -ForegroundColor Yellow
+        if ($a.DisplayName -match '(?i)python') { Warn 'CP19 Windows 11 scored removing Python 3 - keep it only if the README requires Python.' }
+        if ($a.DisplayName -match '(?i)spotify|discord|itunes|vlc|kodi|plex') { Warn 'Media/chat app: remove only if the README says non-work software is prohibited.' }
+        if (-not (Ask "Uninstall $($a.DisplayName)? (no if the README requires it)")) { continue }
+        $cmd = $a.QuietUninstallString; if (-not $cmd) { $cmd = $a.UninstallString }
+        if (-not $cmd) { Warn 'No uninstall command registered - remove it via Programs and Features.'; continue }
+        if ($cmd -match '(?i)msiexec') {
+            $guid = [regex]::Match($cmd, '\{[0-9A-Fa-f\-]+\}').Value
+            if (-not $guid) { Warn "No product code in '$cmd' - use Programs and Features."; continue }
+            Start-Process msiexec.exe -ArgumentList "/x $guid /qn /norestart" -Wait
+        } else {
+            Warn 'The uninstaller may open a window - click through it.'
+            Start-Process cmd.exe -ArgumentList "/c `"$cmd`"" -Wait
+        }
+        Ok "Uninstall run for $($a.DisplayName)"
+    }
+    # Store / AppX apps (Win11-style images: WildTangent, games, Jellyfin...)
+    if (Get-Command Get-AppxPackage -ErrorAction SilentlyContinue) {
+        foreach ($p in Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $ProhibitedRx -or $_.Name -match '(?i)xbox|solitaire|candycrush|king\.com|wildtangent' }) {
+            if (Ask "Remove app package $($p.Name)?") { Remove-AppxPackage -Package $p.PackageFullName -AllUsers -ErrorAction SilentlyContinue; Ok "Removed $($p.Name)" }
+        }
+    }
+    # Windows optional features that are servers in disguise
+    foreach ($f in 'TelnetClient', 'TFTP', 'SimpleTCP', 'SMB1Protocol') {
+        $st = Get-WindowsOptionalFeature -Online -FeatureName $f -ErrorAction SilentlyContinue
+        if ($st -and $st.State -eq 'Enabled') { Disable-WindowsOptionalFeature -Online -FeatureName $f -NoRestart | Out-Null; Ok "Disabled feature $f" }
+    }
+    # Portable programs that are not "installed" (CCleaner64.exe or GooseDesktop on a desktop, etc.)
+    Write-Host "`nLoose executables / archives in user folders and C:\ :" -ForegroundColor Yellow
+    $roots = @(Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) + 'C:\', 'C:\ProgramData', 'C:\Program Files', 'C:\Program Files (x86)'
+    $loose = foreach ($r in $roots) {
+        $depth = 0; if ($r -match '(?i)^C:\\Users\\') { $depth = 4 } elseif ($r -match '(?i)Program Files') { $depth = 1 }
+        Get-ChildItem -LiteralPath $r -Recurse -Depth $depth -File -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch '(?i)\\AppData\\Local\\(Microsoft|Packages|Temp\\.*\.tmp)' -and
+                           ($_.Name -match $ProhibitedRx -or $_.Name -match '(?i)^(nc|nc64|ncat|netcat|socat|mimikatz|pwdump|wce|procdump|psexec)\.exe$') }
+    }
+    foreach ($f in ($loose | Sort-Object FullName -Unique)) {
+        Write-Host "  $($f.FullName)"
+        if (Ask "  Quarantine $($f.Name)?") {
+            $proc = Get-Process | Where-Object { $_.Path -eq $f.FullName }
+            $proc | Stop-Process -Force -ErrorAction SilentlyContinue
+            Move-ToQuarantine $f.FullName
+        }
+    }
+    # Folders of known portable junk (GooseDesktop ships as a folder of files)
+    foreach ($d in Get-ChildItem 'C:\Users\*\*', 'C:\Users\*\*\*', 'C:\', 'C:\ProgramData' -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '(?i)goose|ccleaner|tini|netcat|nmap|wireshark|brutus|cain' }) {
+        if (Ask "Folder $($d.FullName) looks like prohibited software. Quarantine the whole folder?") {
+            Get-Process | Where-Object { $_.Path -like "$($d.FullName)\*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+            Move-ToQuarantine $d.FullName
+        }
+    }
+}
+
+function Invoke-Files {
+    Step 'PROHIBITED FILES'
+    $skip = @($script:KeptShares + (Get-SmbShare | Where-Object { $_.Name -notmatch '^(ADMIN\$|IPC\$|[A-Z]\$|print\$)$' } | ForEach-Object { $_.Path })) | Where-Object { $_ } | Sort-Object -Unique
+    function Test-InShare($p) { foreach ($s in $skip) { if ($p -like "$s\*") { return $true } }; return $false }
+    $media = 'mp3', 'mp4', 'wav', 'wma', 'ogg', 'flac', 'aac', 'm4a', 'avi', 'mkv', 'mov', 'wmv', 'flv', 'mpg', 'mpeg', 'm4v', '3gp', 'webm', 'mid', 'midi'
+    $mf = Get-ChildItem 'C:\Users' -Recurse -File -Force -ErrorAction SilentlyContinue |
+          Where-Object { $media -contains $_.Extension.TrimStart('.').ToLower() -and $_.FullName -notmatch '(?i)\\AppData\\' }
+    $mf | Select-Object -ExpandProperty FullName | Out-File (Join-Path $LogDir 'media_files.txt')
+    if ($mf) {
+        $mf | Group-Object DirectoryName | ForEach-Object { '{0,4}  {1}' -f $_.Count, $_.Name }
+        if (Ask 'Delete these media files (no if the README says any are work files)?') {
+            foreach ($f in $mf) { if (Test-InShare $f.FullName) { Warn "Inside a share, NOT deleted: $($f.FullName)"; continue }; Remove-Item -LiteralPath $f.FullName -Force; Ok "Deleted $($f.FullName)" }
+        }
+    } else { Ok 'No media files under C:\Users.' }
+
+    # Plain-text files with passwords ("Removed plain text file with passwords in it")
+    Write-Host "`nText files mentioning passwords:" -ForegroundColor Yellow
+    $txt = Get-ChildItem 'C:\Users', 'C:\inetpub', 'C:\ftp', 'C:\Shares' -Recurse -File -Force -Include *.txt, *.csv, *.log, *.ini, *.xml, *.conf, *.cfg, *.bak, *.rtf -ErrorAction SilentlyContinue |
+           Where-Object { $_.FullName -notmatch '(?i)\\AppData\\' -and $_.Length -lt 5MB }
+    $hits = $txt | Where-Object { Select-String -LiteralPath $_.FullName -Pattern 'password|passwd|pwd\s*[:=]|credit card|ssn|social security' -Quiet -ErrorAction SilentlyContinue }
+    foreach ($h in $hits) {
+        Write-Host "  $($h.FullName)"
+        Get-Content -LiteralPath $h.FullName -TotalCount 5 -ErrorAction SilentlyContinue | ForEach-Object { "      $_" }
+        if (Test-InShare $h.FullName) { Warn '  Inside a share - review only (deleting business files from a share is a penalty).'; continue }
+        if (Ask '  Delete this file?') { Remove-Item -LiteralPath $h.FullName -Force; Ok "Deleted $($h.FullName)" }
+    }
+
+    # Exploit / attack scripts (CP19 Windows 11 "Remove shellshock exploit script": C:\Users\sofia\Downloads\shellshock-exploit.py)
+    Write-Host "`nScripts that look like exploits or backdoors:" -ForegroundColor Yellow
+    $scr = Get-ChildItem 'C:\Users' -Recurse -File -Force -Include *.py, *.sh, *.ps1, *.psm1, *.bat, *.cmd, *.vbs, *.js, *.pl, *.rb, *.php, *.hta -ErrorAction SilentlyContinue |
+           Where-Object { $_.FullName -notmatch '(?i)\\AppData\\' -and $_.Length -lt 2MB }
+    foreach ($f in $scr) {
+        if ($f.Name -notmatch '(?i)exploit|shellshock|payload|revshell|reverse|backdoor|keylog|hack|crack|bind.?shell|rootkit') { continue }
+        if (Test-InShare $f.FullName) { Warn "Inside a share - review only: $($f.FullName)"; continue }
+        Write-Host "  $($f.FullName)"
+        if (Ask '  Delete this script?') { Remove-Item -LiteralPath $f.FullName -Force; Ok "Deleted $($f.FullName)" }
+    }
+    # Everything else is only listed: open each one and judge it yourself (a backdoor can have an innocent name).
+    $scr | Where-Object { $_.Name -notmatch '(?i)exploit|shellshock|payload|revshell|reverse|backdoor|keylog|hack|crack|bind.?shell|rootkit' } |
+        Select-Object -ExpandProperty FullName | Tee-Object -FilePath (Join-Path $LogDir 'scripts_to_review.txt') | ForEach-Object { Write-Host "  review: $_" }
+
+    # Archives of hacking tools (CP18 Server 2019 "Removed Brutus password cracker archive")
+    # Skip the big system trees BEFORE recursing (filtering afterwards still walks all of C:\Windows - minutes).
+    $arcRoots = @(Get-ChildItem 'C:\' -Directory -Force -ErrorAction SilentlyContinue |
+                  Where-Object { $_.Name -notmatch '^(Windows|Program Files|Program Files \(x86\)|\$Recycle\.Bin|System Volume Information|Recovery|PerfLogs|Config\.Msi|\$WinREAgent)$' } |
+                  ForEach-Object { $_.FullName })
+    $arcFiles = @(Get-ChildItem 'C:\' -File -Force -ErrorAction SilentlyContinue) +
+                @(Get-ChildItem -LiteralPath $arcRoots -Recurse -Depth 5 -File -Force -Include *.zip, *.7z, *.rar, *.tar, *.gz, *.iso, *.msi, *.exe -ErrorAction SilentlyContinue)
+    $arc = $arcFiles |
+           Where-Object { $_.FullName -notmatch '(?i)\\(AppData|Windows|Program Files|Program Files \(x86\)|ProgramData\\Microsoft)\\' -and
+                          $_.Name -match '(?i)crack|hack|brutus|hydra|darknet|exploit|keylog|\brat\b|nmap|wireshark|metasploit|\bcain\b|ripper|hashcat|ophcrack|pyrdp|backdoor|payload|revshell|webshell|torrent|mimikatz' }
+    foreach ($a in $arc) {
+        if (Test-InShare $a.FullName) { continue }
+        if (Ask "Delete $($a.FullName)?") { Remove-Item -LiteralPath $a.FullName -Force; Ok "Deleted $($a.FullName)" }
+    }
+}
+
+function Invoke-Backdoors {
+    Step 'BACKDOORS (answer forensics about ports/processes BEFORE this)'
+    if (-not (Ask 'Kill suspicious listeners and quarantine their files now?')) { return }
+    $safeName = '^(System|Idle|svchost|lsass|services|wininit|spoolsv|dns|ntfrs|dfsrs|ismserv|Microsoft\.ActiveDirectory\.WebServices|inetinfo|w3wp|sqlservr|ccs.*|MsMpEng|TermService|winlogon|smss|csrss)$'
+    $badName  = '^(nc|nc64|ncat|netcat|socat|bd|mfc|tini|backdoor|shell|rev|revshell|payload|meterpreter|plink|chisel|ngrok)$'
+    $seen = @{}
+    foreach ($c in Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue) {
+        $procId = $c.OwningProcess
+        if ($seen.ContainsKey($procId) -or $procId -le 4) { continue }; $seen[$procId] = $true
+        $p = Get-Process -Id $procId -ErrorAction SilentlyContinue; if (-not $p) { continue }
+        if ($p.ProcessName -match $safeName -and $p.ProcessName -notmatch $badName) { continue }
+        $path = $p.Path
+        if (-not $path) { $path = (Get-CimInstance Win32_Process -Filter "ProcessId=$procId").ExecutablePath }
+        $sig = $null; if ($path) { $sig = (Get-AuthenticodeSignature -FilePath $path -ErrorAction SilentlyContinue).Status }
+        $odd = ($path -and $path -notmatch '(?i)^C:\\(Windows|Program Files|Program Files \(x86\))\\')
+        $unsignedSys = ($path -match '(?i)^C:\\Windows\\' -and $sig -ne 'Valid')        # mfc.exe planted in System32
+        if (-not ($p.ProcessName -match $badName -or $odd -or $unsignedSys)) { continue }
+        Write-Host "`nSuspicious listener: $($p.ProcessName) pid $procId port $($c.LocalPort)  path=$path  signature=$sig" -ForegroundColor Red
+        $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$procId").CommandLine; Write-Host "  cmd: $cmd"
+        if (-not (Ask "Kill pid $procId and quarantine $path?")) { continue }
+        # Services / tasks that would restart it
+        # Match the full path (or the bare file name as a whole word) - a plain "*nc.exe*" would also hit "...sync.exe"
+        $leafRx = '(^|[\\"\s])' + [regex]::Escape((Split-Path $path -Leaf)) + '($|["\s])'
+        Get-CimInstance Win32_Service | Where-Object { $_.PathName -and ($_.PathName -like "*$path*" -or $_.PathName -match $leafRx) } | ForEach-Object {
+            Stop-Service -Name $_.Name -Force -ErrorAction SilentlyContinue; Set-Service -Name $_.Name -StartupType Disabled -ErrorAction SilentlyContinue
+            sc.exe delete $_.Name | Out-Null; Ok "Removed service $($_.Name) that ran it"
+        }
+        Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $ex = ($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' '; $ex -like "*$path*" -or $ex -match $leafRx } | ForEach-Object {
+            Unregister-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -Confirm:$false; Ok "Removed scheduled task $($_.TaskPath)$($_.TaskName)"
+        }
+        Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 500
+        Move-ToQuarantine $path
+    }
+
+    Step 'PERSISTENCE REPORT (services, scheduled tasks, Run keys, startup folders)'
+    $oddRx = '(?i)\\Users\\|\\Temp\\|\\ProgramData\\(?!Microsoft)|\\AppData\\|\\Public\\|\bnc(64)?\.exe|ncat|netcat|powershell.*-e(nc|ncodedcommand)?\s|mshta|regsvr32.*http|rundll32.*http|bitsadmin|certutil.*-urlcache'
+    $rep = Join-Path $LogDir 'persistence.txt'; '' | Out-File $rep
+    Get-CimInstance Win32_Service | Where-Object { $_.PathName -match $oddRx } | ForEach-Object {
+        "SERVICE  $($_.Name)  $($_.State)  $($_.PathName)" | Tee-Object -FilePath $rep -Append
+        if (Ask "  Stop and disable service $($_.Name)?") { Stop-Service $_.Name -Force -ErrorAction SilentlyContinue; Set-Service $_.Name -StartupType Disabled -ErrorAction SilentlyContinue; Ok "Disabled $($_.Name)" }
+    }
+    Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskPath -notmatch '^\\Microsoft\\' } | ForEach-Object {
+        $act = ($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' ; '
+        "TASK  $($_.TaskPath)$($_.TaskName)  [$($_.State)]  $act" | Tee-Object -FilePath $rep -Append
+        if ($act -match $oddRx -and (Ask "  Remove task $($_.TaskName)?")) { Unregister-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -Confirm:$false; Ok "Removed task $($_.TaskName)" }
+    }
+    foreach ($rk in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce',
+                    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run', 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run') {
+        $it = Get-ItemProperty $rk -ErrorAction SilentlyContinue; if (-not $it) { continue }
+        foreach ($prop in $it.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' }) {
+            "RUNKEY  $rk  $($prop.Name) = $($prop.Value)" | Tee-Object -FilePath $rep -Append
+            if ($prop.Value -match $oddRx -and (Ask "  Remove Run entry $($prop.Name)?")) { Remove-ItemProperty -Path $rk -Name $prop.Name; Ok "Removed $($prop.Name)" }
+        }
+    }
+    Get-ChildItem 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp', 'C:\Users\*\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup' -File -ErrorAction SilentlyContinue |
+        Where-Object Name -ne 'desktop.ini' | ForEach-Object { "STARTUP  $($_.FullName)" | Tee-Object -FilePath $rep -Append }
+    # Accessibility-binary hijacks (sethc/utilman replaced by cmd)
+    foreach ($b in 'sethc.exe', 'utilman.exe', 'osk.exe', 'narrator.exe', 'magnify.exe') {
+        $ifeo = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$b"
+        $dbg = (Get-ItemProperty $ifeo -Name Debugger -ErrorAction SilentlyContinue).Debugger
+        if ($dbg) { Warn "IFEO debugger on $b -> $dbg"; if (Ask "Remove it?") { Remove-ItemProperty $ifeo -Name Debugger; Ok "Removed IFEO $b" } }
+    }
+    Ok "Persistence report: $rep"
+}
+
+function Invoke-CIS {
+    Step 'CIS WINDOWS 11 ENTERPRISE LEVEL 1 EXTRAS'
+    Get-ServiceAnswers
+    $role = 'MS'; if ($script:IsDC) { $role = 'DC' }
+
+    # --- 2.2 User Rights Assignment: CIS values for rights that do not break a CyberPatriot image ---
+    $L = Export-SecPolicy
+    $rights = [ordered]@{
+        SeTrustedCredManAccessPrivilege = ''                                    # 2.2.1  No One
+        SeNetworkLogonRight             = '*S-1-5-32-544,*S-1-5-32-555'         # 2.2.2  Administrators, Remote Desktop Users
+        SeTcbPrivilege                  = ''                                    # 2.2.3  No One
+        SeIncreaseQuotaPrivilege        = '*S-1-5-32-544,*S-1-5-19,*S-1-5-20'   # 2.2.4
+        SeInteractiveLogonRight         = '*S-1-5-32-544,*S-1-5-32-545'         # 2.2.5  Administrators, Users
+        SeRemoteInteractiveLogonRight   = '*S-1-5-32-544,*S-1-5-32-555'         # 2.2.6  Administrators, Remote Desktop Users
+        SeBackupPrivilege               = '*S-1-5-32-544'                       # 2.2.7
+        SeSystemtimePrivilege           = '*S-1-5-32-544,*S-1-5-19'             # 2.2.8
+        SeTimeZonePrivilege             = '*S-1-5-32-544,*S-1-5-19,*S-1-5-32-545'   # 2.2.9
+        SeCreatePagefilePrivilege       = '*S-1-5-32-544'                       # 2.2.10
+        SeCreateTokenPrivilege          = ''                                    # 2.2.11
+        SeCreateGlobalPrivilege         = '*S-1-5-32-544,*S-1-5-19,*S-1-5-20,*S-1-5-6'   # 2.2.12
+        SeCreatePermanentPrivilege      = ''                                    # 2.2.13
+        SeCreateSymbolicLinkPrivilege   = '*S-1-5-32-544'                       # 2.2.14
+        SeDebugPrivilege                = '*S-1-5-32-544'                       # 2.2.15
+        SeDenyNetworkLogonRight         = '*S-1-5-32-546'                       # 2.2.16 Guests
+        SeDenyBatchLogonRight           = '*S-1-5-32-546'                       # 2.2.17
+        SeDenyServiceLogonRight         = '*S-1-5-32-546'                       # 2.2.18
+        SeDenyInteractiveLogonRight     = '*S-1-5-32-546'                       # 2.2.19
+        SeDenyRemoteInteractiveLogonRight = '*S-1-5-32-546'                     # 2.2.20
+        SeEnableDelegationPrivilege     = ''                                    # 2.2.21 No One
+        SeRemoteShutdownPrivilege       = '*S-1-5-32-544'                       # 2.2.22
+        SeAuditPrivilege                = '*S-1-5-19,*S-1-5-20'                 # 2.2.23
+        SeImpersonatePrivilege          = '*S-1-5-32-544,*S-1-5-19,*S-1-5-20,*S-1-5-6'   # 2.2.24
+        SeIncreaseBasePriorityPrivilege = '*S-1-5-32-544,*S-1-5-90-0'           # 2.2.25
+        SeLoadDriverPrivilege           = '*S-1-5-32-544'                       # 2.2.26
+        SeLockMemoryPrivilege           = ''                                    # 2.2.27
+        SeSecurityPrivilege             = '*S-1-5-32-544'                       # 2.2.30
+        SeRelabelPrivilege              = ''                                    # 2.2.31
+        SeSystemEnvironmentPrivilege    = '*S-1-5-32-544'                       # 2.2.32
+        SeManageVolumePrivilege         = '*S-1-5-32-544'                       # 2.2.33
+        SeProfileSingleProcessPrivilege = '*S-1-5-32-544'                       # 2.2.34
+        SeSystemProfilePrivilege        = '*S-1-5-32-544,*S-1-5-80-3139157870-2983391045-3678747466-658725712-1809340420'  # 2.2.35
+        SeAssignPrimaryTokenPrivilege   = '*S-1-5-19,*S-1-5-20'                 # 2.2.36
+        SeRestorePrivilege              = '*S-1-5-32-544'                       # 2.2.37
+        SeShutdownPrivilege             = '*S-1-5-32-544,*S-1-5-32-545'         # 2.2.38 Administrators, Users
+        SeTakeOwnershipPrivilege        = '*S-1-5-32-544'                       # 2.2.39
+    }
+    if (Get-Service vmms -ErrorAction SilentlyContinue) { $rights['SeCreateSymbolicLinkPrivilege'] += ',*S-1-5-83-0' }   # Hyper-V VMs
+    if ($script:KeepIIS) { $rights['SeImpersonatePrivilege'] += ',*S-1-5-32-568' }   # IIS_IUSRS
+    foreach ($k in @($rights.Keys)) {
+        $want = @($rights[$k] -split ',' | Where-Object { $_ })
+        # Keep service identities that are already there (NT SERVICE\*, IIS APPPOOL\*, Hyper-V VMs): removing
+        # them breaks SQL Server, IIS app pools or Hyper-V, and they are never people.
+        $cur = Get-InfValue $L 'Privilege Rights' $k
+        if ($cur) { $want += @($cur -split ',' | Where-Object { $_ -match '^\*S-1-5-(80|82|83)-' }) }
+        Set-InfValue $L 'Privilege Rights' $k (($want | Select-Object -Unique) -join ',')
+    }
+    Import-SecPolicy $L 'USER_RIGHTS'
+    Ok 'User rights set to CIS values (no individual accounts hold privileged rights).'
+
+    # --- 2.3 Security Options not already set elsewhere ---
+    $lsa = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
+    $sys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    $wl  = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    $net = 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters'
+    $srv = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters'
+    Set-Reg $sys 'NoConnectedUser' 3                       # 2.3.1.1 Block Microsoft accounts
+    Set-Reg $lsa 'CrashOnAuditFail' 0                      # 2.3.2.2
+    Set-Reg $wl  'AllocateDASD' '0' 'String'               # 2.3.4.1 only Administrators format removable media
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Providers\LanMan Print Services\Servers' 'AddPrinterDrivers' 1  # 2.3.4.2
+    Set-Reg $net 'RequireSignOrSeal' 1; Set-Reg $net 'SealSecureChannel' 1; Set-Reg $net 'SignSecureChannel' 1   # 2.3.6.1-3
+    Set-Reg $net 'DisablePasswordChange' 0; Set-Reg $net 'MaximumPasswordAge' 30; Set-Reg $net 'RequireStrongKey' 1 # 2.3.6.4-6
+    Set-Reg $sys 'LegalNoticeCaption' 'Authorized use only' 'String'                                                 # 2.3.7.5
+    Set-Reg $sys 'LegalNoticeText' 'This system is for authorized users only. Activity may be monitored and reported.' 'String'  # 2.3.7.4
+    Set-Reg $wl  'CachedLogonsCount' '4' 'String'          # 2.3.7.6
+    Set-Reg $wl  'PasswordExpiryWarning' 14                # 2.3.7.7
+    Set-Reg $wl  'ScRemoveOption' '1' 'String'             # 2.3.7.9 lock on smart card removal
+    Set-Reg $srv 'AutoDisconnect' 15                       # 2.3.9.1
+    Set-Reg $srv 'enableforcedlogoff' 1                    # 2.3.9.4
+    Set-Reg $srv 'SMBServerNameHardeningLevel' 1           # 2.3.9.5
+    Set-Reg $srv 'NullSessionPipes' ([string[]]@('')) 'MultiString'    # 2.3.10.7 (none)
+    Set-Reg $srv 'NullSessionShares' ([string[]]@('')) 'MultiString'   # 2.3.10.12 (none)
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurePipeServers\Winreg\AllowedExactPaths' 'Machine' ([string[]]@('System\CurrentControlSet\Control\ProductOptions', 'System\CurrentControlSet\Control\Server Applications', 'Software\Microsoft\Windows NT\CurrentVersion')) 'MultiString'  # 2.3.10.8
+    if ($role -eq 'MS') { Set-Reg $lsa 'RestrictRemoteSAM' 'O:BAG:BAD:(A;;RC;;;BA)' 'String' }  # 2.3.10.11
+    Set-Reg $lsa 'ForceGuest' 0                            # 2.3.10.13 classic sharing model
+    Set-Reg $lsa 'UseMachineId' 1                          # 2.3.11.1
+    Set-Reg "$lsa\MSV1_0" 'AllowNullSessionFallback' 0     # 2.3.11.2
+    Set-Reg "$lsa\pku2u" 'AllowOnlineID' 0                 # 2.3.11.3
+    Set-Reg "$sys\Kerberos\Parameters" 'SupportedEncryptionTypes' 2147483640   # 2.3.11.4 AES only
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\LDAP' 'LDAPClientIntegrity' 1   # 2.3.11.8
+    Set-Reg "$lsa\MSV1_0" 'NTLMMinClientSec' 537395200     # 2.3.11.9 NTLMv2 + 128-bit
+    Set-Reg "$lsa\MSV1_0" 'NTLMMinServerSec' 537395200     # 2.3.11.10
+    Set-Reg $sys 'ShutdownWithoutLogon' 0                  # 2.3.13.1
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Kernel' 'ObCaseInsensitive' 1   # 2.3.15.1
+    Set-Reg $sys 'EnableSecureUIAPaths' 1                  # 2.3.17.6
+    Set-Reg $sys 'EnableVirtualization' 1                  # 2.3.17.8
+    Ok 'CIS security options applied.'
+
+    # --- 9 Firewall: inbound blocked by default, logging on every profile ---
+    foreach ($p in 'Domain', 'Private', 'Public') {
+        Set-NetFirewallProfile -Profile $p -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Allow `
+            -NotifyOnListen False -LogFileName "%SystemRoot%\System32\logfiles\firewall\${p}fw.log" -LogMaxSizeKilobytes 16384 `
+            -LogBlocked True -LogAllowed True -ErrorAction SilentlyContinue
+    }
+    if ($script:KeepRDP) { Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue }
+    Ok 'Firewall: inbound block + logging (16 MB, dropped and allowed) on all profiles.'
+
+    # --- 18 Administrative Templates (registry-backed policies) ---
+    $pol = 'HKLM:\SOFTWARE\Policies\Microsoft'
+    Set-Reg "$pol\Windows\Personalization" 'NoLockScreenCamera' 1                  # 18.1.1.1
+    Set-Reg "$pol\Windows\Personalization" 'NoLockScreenSlideshow' 1               # 18.1.1.2
+    Set-Reg "$pol\InputPersonalization" 'AllowInputPersonalization' 0               # 18.1.2.2
+    Set-Reg "$pol\Windows NT\DNSClient" 'EnableMulticast' 0                         # 18.6.4.4 LLMNR off
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters' 'NodeType' 2 # 18.4.6 P-node (no NetBIOS broadcasts)
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest' 'UseLogonCredential' 0   # 18.4.7 no clear-text creds in memory
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\mrxsmb10' 'Start' 4           # 18.4.3 SMB1 client driver off
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\kernel' 'DisableExceptionChainValidation' 0   # 18.4.5 SEHOP
+    Set-Reg $lsa 'RunAsPPL' 1                                                       # LSA protection (after reboot)
+    # MSS legacy settings
+    Set-Reg $wl 'AutoAdminLogon' '0' 'String'                                       # 18.5.1
+    Remove-ItemProperty -Path $wl -Name 'DefaultPassword' -ErrorAction SilentlyContinue   # stored autologon password in clear text
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' 'DisableIPSourceRouting' 2   # 18.5.2
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' 'DisableIPSourceRouting' 2    # 18.5.3
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' 'EnableICMPRedirect' 0        # 18.5.4
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters' 'NoNameReleaseOnDemand' 1     # 18.5.6
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' 'SafeDllSearchMode' 1           # 18.5.8
+    Set-Reg $wl 'ScreenSaverGracePeriod' '5' 'String'                                                # 18.5.9
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Services\Eventlog\Security' 'WarningLevel' 90            # 18.5.12
+    # Network
+    Set-Reg "$pol\Windows\LanmanWorkstation" 'AllowInsecureGuestAuth' 0             # 18.6.8.1
+    Set-Reg "$pol\Windows\Network Connections" 'NC_AllowNetBridge_NLA' 0            # 18.6.11.2
+    Set-Reg "$pol\Windows\Network Connections" 'NC_ShowSharedAccessUI' 0            # 18.6.11.3
+    Set-Reg "$pol\Windows\Network Connections" 'NC_StdDomainUserSetLocation' 1      # 18.6.11.4
+    Set-Reg "$pol\Windows\NetworkProvider\HardenedPaths" '\\*\NETLOGON' 'RequireMutualAuthentication=1, RequireIntegrity=1' 'String'  # 18.6.14.1
+    Set-Reg "$pol\Windows\NetworkProvider\HardenedPaths" '\\*\SYSVOL' 'RequireMutualAuthentication=1, RequireIntegrity=1' 'String'
+    Set-Reg "$pol\Windows\WcmSvc\GroupPolicy" 'fMinimizeConnections' 3              # 18.6.21.1
+    # Printers (PrintNightmare)
+    if (-not $script:KeepPrint) { Set-Reg "$pol\Windows NT\Printers" 'RegisterSpoolerRemoteRpcEndPoint' 2 }   # 18.7.1
+    Set-Reg "$pol\Windows NT\Printers\PointAndPrint" 'RestrictDriverInstallationToAdministrators' 1  # 18.7.7
+    Set-Reg "$pol\Windows NT\Printers\PointAndPrint" 'NoWarningNoElevationOnInstall' 0
+    Set-Reg "$pol\Windows NT\Printers\PointAndPrint" 'UpdatePromptSettings' 0
+    # System
+    Set-Reg "$sys\Audit" 'ProcessCreationIncludeCmdLine_Enabled' 1                  # 18.9.3.1
+    Set-Reg "$pol\Windows\CredentialsDelegation" 'AllowProtectedCreds' 1           # 18.9.4.2
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Policies\EarlyLaunch' 'DriverLoadPolicy' 3   # 18.9.13.1
+    Set-Reg "$pol\Windows NT\Printers" 'DisableWebPnPDownload' 1                    # 18.9.20.1.1
+    Set-Reg "$pol\Windows NT\Printers" 'DisableHTTPPrinting' 1                      # 18.9.20.1.5
+    Set-Reg "$pol\Windows\System" 'BlockUserFromShowingAccountDetailsOnSignin' 1    # 18.9.27.1
+    Set-Reg "$pol\Windows\System" 'DontDisplayNetworkSelectionUI' 1                 # 18.9.27.2
+    Set-Reg "$pol\Windows\System" 'DontEnumerateConnectedUsers' 1                   # 18.9.27.3
+    if ($role -eq 'MS') { Set-Reg "$pol\Windows\System" 'EnumerateLocalUsers' 0 }   # 18.9.27.4
+    Set-Reg "$pol\Windows\System" 'DisableLockScreenAppNotifications' 1             # 18.9.27.5
+    Set-Reg "$pol\Windows\System" 'AllowDomainPINLogon' 0                           # 18.9.27.6
+    Set-Reg "$pol\Power\PowerSettings\0e796bdb-100d-47d6-a2d5-f7d2daa51f51" 'DCSettingIndex' 1   # 18.9.33.6 password on wake
+    Set-Reg "$pol\Power\PowerSettings\0e796bdb-100d-47d6-a2d5-f7d2daa51f51" 'ACSettingIndex' 1
+    $tsp = "$pol\Windows NT\Terminal Services"
+    Set-Reg $tsp 'fAllowUnsolicited' 0                                              # 18.9.35.1
+    Set-Reg $tsp 'fAllowToGetHelp' 0                                                # 18.9.35.2
+    # Windows components
+    Set-Reg $sys 'MSAOptional' 1                                                    # 18.10.6.1
+    Set-Reg "$pol\Windows\CloudContent" 'DisableWindowsConsumerFeatures' 1          # 18.10.12.3
+    Set-Reg "$pol\Windows\CredUI" 'DisablePasswordReveal' 1                         # 18.10.14.1
+    Set-Reg "$pol\Windows\DataCollection" 'AllowTelemetry' 1                        # 18.10.15.1 required data only
+    Set-Reg "$pol\Windows\DataCollection" 'DoNotShowFeedbackNotifications' 1
+    foreach ($log in @(@('Application', 32768), @('Security', 196608), @('Setup', 32768), @('System', 32768))) {   # 18.10.26
+        Set-Reg "$pol\Windows\EventLog\$($log[0])" 'Retention' '0' 'String'
+        Set-Reg "$pol\Windows\EventLog\$($log[0])" 'MaxSize' $log[1]
+    }
+    Set-Reg "$pol\Windows\Explorer" 'NoDataExecutionPrevention' 0                   # 18.10.29.2
+    Set-Reg "$pol\Windows\Explorer" 'NoHeapTerminationOnCorruption' 0               # 18.10.29.3
+    Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'PreXPSP2ShellProtocolBehavior' 0   # 18.10.29.4
+    Set-Reg $tsp 'DisablePasswordSaving' 1                                          # 18.10.57.2.2
+    Set-Reg $tsp 'fDisableCdm' 1                                                    # 18.10.57.3.3.2
+    Set-Reg $tsp 'fPromptForPassword' 1                                             # 18.10.57.3.9.1
+    Set-Reg $tsp 'fEncryptRPCTraffic' 1                                             # 18.10.57.3.9.2
+    Set-Reg $tsp 'SecurityLayer' 2                                                  # 18.10.57.3.9.3
+    Set-Reg $tsp 'UserAuthentication' 1                                             # 18.10.57.3.9.4 NLA by policy
+    Set-Reg $tsp 'MinEncryptionLevel' 3                                             # 18.10.57.3.9.5
+    Set-Reg $tsp 'DeleteTempDirsOnExit' 1                                           # 18.10.57.3.11.1
+    Set-Reg "$pol\Internet Explorer\Feeds" 'DisableEnclosureDownload' 1             # 18.10.58.1
+    Set-Reg "$pol\Windows\Windows Search" 'AllowIndexingEncryptedStoresOrItems' 0   # 18.10.59.3
+    # Windows Installer: "Always install with elevated privileges" is a classic privilege-escalation backdoor
+    Set-Reg "$pol\Windows\Installer" 'AlwaysInstallElevated' 0                      # 18.10.81.2
+    Set-Reg "$pol\Windows\Installer" 'EnableUserControl' 0                          # 18.10.81.1
+    Get-ChildItem 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' } | ForEach-Object {
+        $k = "Registry::HKEY_USERS\$($_.PSChildName)\Software\Policies\Microsoft\Windows\Installer"
+        if (Test-Path $k) { Set-ItemProperty -Path $k -Name 'AlwaysInstallElevated' -Value 0 -ErrorAction SilentlyContinue; Ok "AlwaysInstallElevated cleared for $(Get-SidName $_.PSChildName)" }
+    }
+    Set-Reg $sys 'DisableAutomaticRestartSignOn' 1                                  # 18.10.82.1
+    Set-Reg "$pol\Windows\PowerShell\ScriptBlockLogging" 'EnableScriptBlockLogging' 1   # 18.10.87.1
+    $wr = "$pol\Windows\WinRM"
+    Set-Reg "$wr\Client" 'AllowBasic' 0; Set-Reg "$wr\Client" 'AllowUnencryptedTraffic' 0; Set-Reg "$wr\Client" 'AllowDigest' 0   # 18.10.89.1
+    Set-Reg "$wr\Service" 'AllowBasic' 0; Set-Reg "$wr\Service" 'AllowUnencryptedTraffic' 0; Set-Reg "$wr\Service" 'DisableRunAs' 1   # 18.10.89.2
+    Set-Reg "$pol\Windows\WindowsUpdate\AU" 'NoAutoRebootWithLoggedOnUsers' 0       # 18.10.92.1.1
+    Set-Reg "$pol\Windows\WindowsUpdate" 'ManagePreviewBuildsPolicyValue' 1         # 18.10.92.4.1
+    # Windows 11 workstation extras (CIS 18.10.x)
+    Set-Reg "$pol\Windows\Windows Search" 'AllowCortana' 0                          # 18.10.59.4
+    Set-Reg "$pol\Windows\Windows Search" 'AllowSearchToUseLocation' 0              # 18.10.59.6
+    Set-Reg "$pol\Windows\GameDVR" 'AllowGameDVR' 0                                 # 18.10.42.1
+    Set-Reg "$pol\Windows\Messaging" 'AllowMessageSync' 0                           # 18.10.40.1
+    Set-Reg "$pol\WindowsInkWorkspace" 'AllowWindowsInkWorkspace' 1                 # 18.10.79.2 (not above lock screen)
+    Set-Reg "$pol\Windows\Device Metadata" 'PreventDeviceMetadataFromNetwork' 1     # 18.9.7.2
+    Set-Reg "$pol\Windows\AppPrivacy" 'LetAppsActivateWithVoiceAboveLock' 2         # 18.10.5.1
+    Set-Reg "$pol\Edge" 'SmartScreenEnabled' 1                                      # Edge SmartScreen on
+    Set-Reg "$pol\Edge" 'PreventSmartScreenPromptOverride' 1                        # ...and users cannot click past it
+    Set-Reg "$pol\Edge" 'SmartScreenPuaEnabled' 1
+    Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\SAM' 'RelaxMinimumPasswordLengthLimits' 1   # 1.1.6 lets 14+ minimum stick
+    Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'NoAutorun' 1
+    Ok 'CIS administrative templates applied (LLMNR, WDigest, SMB1 client, LSA protection, RDP, WinRM, Installer, event logs, Edge SmartScreen, Cortana/Game DVR off).'
+
+
+    # --- 18.10.43 Defender: ASR rules, network protection, removable drives ---
+    try {
+        $asr = @(
+            '56a863a9-875e-4185-98a7-b882c64b5ce5',  # abuse of exploited vulnerable signed drivers
+            '7674ba52-37eb-4a4f-a9a1-f0f9a1619a2c',  # Adobe Reader child processes
+            'd4f940ab-401b-4efc-aadc-ad5f3c50688a',  # Office child processes
+            '9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2',  # credential stealing from lsass
+            'be9ba2d9-53ea-4cdc-84e5-9b1eeee46550',  # executable content from email
+            '5beb7efe-fd9a-4556-801d-275e5ffc04cc',  # obfuscated scripts
+            'd3e037e1-3eb8-44c8-a917-57927947596d',  # JS/VBS launching downloaded executables
+            '3b576869-a4ec-4529-8536-b80a7769e899',  # Office creating executable content
+            '75668c1f-73b5-4cf0-bb93-3ecf5cb7cc84',  # Office injecting into processes
+            '26190899-1602-49e8-8b27-eb1d0a1ce869',  # Office communication app child processes
+            'e6db77e5-3df2-4cf1-b95a-636979351e5b',  # persistence through WMI event subscription
+            'b2b3f03d-6a65-4f7b-a9c7-1c7ef74a9ba4',  # untrusted/unsigned processes from USB
+            '92e97fa1-2edf-4476-bdd6-9dd0b4dddc7b',  # Win32 API calls from Office macros
+            'c1db55ab-c21a-4637-bb3f-a12568109d35'   # advanced ransomware protection
+        )
+        Add-MpPreference -AttackSurfaceReductionRules_Ids $asr -AttackSurfaceReductionRules_Actions ($asr | ForEach-Object { 'Enabled' }) -ErrorAction Stop
+        Set-MpPreference -EnableNetworkProtection Enabled -DisableRemovableDriveScanning $false -DisableEmailScanning $false `
+                         -DisableArchiveScanning $false -CheckForSignaturesBeforeRunningScan $true -ErrorAction SilentlyContinue
+        Update-MpSignature -ErrorAction SilentlyContinue
+        Ok 'Defender ASR rules (block), network protection, removable-drive and email scanning on.'
+    } catch { Warn "Defender ASR could not be set: $($_.Exception.Message)" }
+
+    gpupdate /target:computer /force | Out-Null
+    Warn 'Some CIS settings (LSA protection, SMB1 client driver) need a REBOOT to take effect.'
+    Warn 'Left alone on purpose: renaming Administrator/Guest (the README may name them), denying network logon to local accounts, BitLocker and Credential Guard (VM images).'
+}
+
+function Invoke-Verify {
+    Step 'VERIFICATION'
+    # ErrorActionPreference Stop: a missing registry key becomes a clean FAIL instead of a red error
+    function Chk($label, [scriptblock]$t) { $r = $false; $ErrorActionPreference = 'Stop'; try { $r = [bool](& $t) } catch {}; $ErrorActionPreference = 'Continue'; if ($r) { Write-Host "  OK    $label" -ForegroundColor Green } else { Write-Host "  FAIL  $label" -ForegroundColor Red } }
+    $L = Export-SecPolicy
+    Chk 'Min password length >= 14'      { [int](Get-InfValue $L 'System Access' 'MinimumPasswordLength') -ge 14 }
+    Chk 'Complexity on'                  { (Get-InfValue $L 'System Access' 'PasswordComplexity') -eq '1' }
+    Chk 'Reversible encryption off'      { (Get-InfValue $L 'System Access' 'ClearTextPassword') -eq '0' }
+    Chk 'Lockout threshold 5-50'         { $v = [int](Get-InfValue $L 'System Access' 'LockoutBadCount'); $v -ge 5 -and $v -le 50 }
+    Chk 'Everyone not in network logon'  { (Get-InfValue $L 'Privilege Rights' 'SeNetworkLogonRight') -notmatch 'S-1-1-0' }
+    Chk 'Firewall on (all profiles)'     { -not (Get-NetFirewallProfile | Where-Object { -not $_.Enabled }) }
+    Chk 'SMB1 off'                       { -not (Get-SmbServerConfiguration).EnableSMB1Protocol }
+    Chk 'SMB server signing required'    { (Get-SmbServerConfiguration).RequireSecuritySignature }
+    Chk 'Blank passwords console only'   { (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa').LimitBlankPasswordUse -eq 1 }
+    Chk 'No anonymous SAM enumeration'   { (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa').RestrictAnonymousSAM -eq 1 }
+    Chk 'No Defender .exe exclusion'     { -not ((Get-MpPreference).ExclusionExtension -contains 'exe') }
+    Chk 'Defender real-time on'          { -not (Get-MpPreference).DisableRealtimeMonitoring }
+    Chk 'Guest disabled'                 { -not (Get-LocalUser Guest).Enabled }
+    Chk 'Simple TCP/IP disabled/absent'  { $s = Get-Service simptcp -ErrorAction SilentlyContinue; -not $s -or $s.StartType -eq 'Disabled' }
+    Chk 'Remote Registry disabled'       { (Get-Service RemoteRegistry).StartType -eq 'Disabled' }
+    Chk 'Windows Update auto (AUOptions 4)' { (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU').AUOptions -eq 4 }
+    if (-not $script:KeepRDP) {
+        Chk 'Remote Desktop OFF (policy)'  { (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services').fDenyTSConnections -eq 1 }
+        Chk 'Remote Assistance OFF'        { (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance').fAllowToGetHelp -eq 0 }
+    }
+    Chk 'SMB client signing required'    { (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters').RequireSecuritySignature -eq 1 }
+    Chk 'Don''t display last signed-in'  { (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').DontDisplayLastUserName -eq 1 }
+    Chk 'Admins not enumerated on elevation' { (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\CredUI').EnumerateAdministrators -eq 0 }
+    Chk 'SmartScreen on (Explorer)'      { (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System').EnableSmartScreen -eq 1 }
+    foreach ($b in $script:BlankUsers) { $n = $b; Chk "$n now has a password" { (Get-LocalUser $n).PasswordLastSet -gt (Get-Date).AddHours(-12) } }
+    if ($script:KeepRDP) {
+        Chk 'RDP enabled'                { (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server').fDenyTSConnections -eq 0 }
+        Chk 'RDP NLA on'                 { (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp').UserAuthentication -eq 1 }
+    }
+    Chk 'LLMNR off (CIS 18.6.4.4)'       { (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient' -ErrorAction Stop).EnableMulticast -eq 0 }
+    Chk 'WDigest off (CIS 18.4.7)'        { (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest' -ErrorAction Stop).UseLogonCredential -eq 0 }
+    Chk 'AlwaysInstallElevated off'       { (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer' -ErrorAction Stop).AlwaysInstallElevated -eq 0 }
+    Chk 'No stored autologon password'    { -not (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon').DefaultPassword }
+    Chk 'Firewall inbound default Block'  { -not (Get-NetFirewallProfile | Where-Object { $_.DefaultInboundAction -ne 'Block' }) }
+    Chk 'No user holds Take Ownership'    { (Get-InfValue $L 'Privilege Rights' 'SeTakeOwnershipPrivilege') -notmatch 'S-1-5-21-' }
+    Chk 'No USERS$ share'                { -not (Get-SmbShare -Name 'USERS$' -ErrorAction SilentlyContinue) }
+    Chk 'No listener named nc/bd/mfc/tini' { -not (Get-NetTCPConnection -State Listen | ForEach-Object { (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName } | Where-Object { $_ -match '^(nc|nc64|ncat|netcat|bd|mfc|tini)$' }) }
+    $adminShort = @(Get-GroupMemberNames 'Administrators' | ForEach-Object { ($_ -split '\\')[-1] })
+    foreach ($a in $script:AuthAdmins) { $n = $a; Chk "$n is an administrator" { $adminShort -contains $n } }
+    foreach ($u in $script:AuthUsers)  { $n = $u; Chk "$n is NOT an administrator" { $adminShort -notcontains $n } }
+    Write-Host "`nManual: install ALL Windows updates + reboot, update Notepad++/7-Zip/LibreOffice/browsers in place, re-read the README for required services and software." -ForegroundColor Yellow
+}
+
+function Invoke-All {
+    Invoke-Users; Invoke-Groups; Invoke-Passwords; Invoke-AccountPolicy; Invoke-LocalPolicy
+    Invoke-Defense; Invoke-RDP; Invoke-CIS; Invoke-Shares; Invoke-Services; Invoke-Backdoors; Invoke-Software
+    Invoke-Files; Invoke-Updates; Invoke-Verify
+}
+
+# ------------------------------------------------------------ start
+Clear-Host
+Write-Host 'CRITICAL: Read the README and answer ALL forensics questions FIRST.' -ForegroundColor Red
+Write-Host 'Note the authorized users/admins, required groups, services (is Remote Desktop required?), shares and software.'
+if ((Get-CimInstance Win32_OperatingSystem).Caption -notmatch 'Windows 1[01]') { Warn "This does not look like Windows 11: $((Get-CimInstance Win32_OperatingSystem).Caption)" }
+while ($true) {
+    $a = Read-Host 'Have you completed ALL forensics questions? (yes / no / helper)'
+    if ($a -match '^(y|yes)$') { break }
+    elseif ($a -match '^(h|helper)$') { Invoke-Forensics }
+    else { Write-Host 'Do the forensics questions first. Exiting.'; Stop-Transcript | Out-Null; exit 1 }
+}
+
+while ($true) {
+    Write-Host "`n================ CyberPatriot Windows 11 ================" -ForegroundColor Cyan
+    Write-Host @'
+   1) Users (unauthorized, admins, guest)    9) Services (Simple TCP/IP, RemoteRegistry...)
+   2) Groups (create / add / remove)        10) Backdoors + persistence
+   3) Set passwords                         11) Prohibited software
+   4) Account policy (password, lockout)    12) Prohibited files (media, passwords, archives)
+   5) Local policy (audit, rights, options) 13) Windows Update + app versions
+   6) Firewall, Defender, SmartScreen, SMB1, AutoPlay  14) Verification
+   7) Remote Desktop (off / NLA) + Remote Assistance  15) Forensics helper (read-only)
+   8) Shares (review / remove)              16) Create a required share
+                                            17) CIS benchmark extras (L1)
+   A) Run everything in recommended order    Q) Quit
+'@
+    switch ((Read-Host 'Choice').ToLower()) {
+        '1'  { Invoke-Users }        '2'  { Invoke-Groups }      '3'  { Invoke-Passwords }
+        '4'  { Invoke-AccountPolicy } '5' { Invoke-LocalPolicy }  '6'  { Invoke-Defense }
+        '7'  { Invoke-RDP }          '8'  { Invoke-Shares }      '9'  { Invoke-Services }
+        '10' { Invoke-Backdoors }    '11' { Invoke-Software }    '12' { Invoke-Files }
+        '13' { Invoke-Updates }      '14' { Invoke-Verify }      '15' { Invoke-Forensics }
+        '16' { New-RequiredShare }   '17' { Invoke-CIS }
+        'a'  { Invoke-All }
+        'q'  { Stop-Transcript | Out-Null; Write-Host "Done. Logs in $LogDir"; exit 0 }
+        default { Write-Host 'Unknown choice.' }
+    }
+}

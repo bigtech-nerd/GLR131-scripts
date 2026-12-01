@@ -8,6 +8,7 @@ answer keys and extended with CIS Level 1 benchmark items.
 | [`linux/cp_debian12_harden.sh`](linux/cp_debian12_harden.sh) | Debian 12 (bookworm) | `sudo bash cp_debian12_harden.sh` |
 | [`linux/cp_mint21_harden.sh`](linux/cp_mint21_harden.sh) | Linux Mint 21 (Ubuntu 22.04 base) | `sudo bash cp_mint21_harden.sh` |
 | [`windows/CyberPatriot_Server2022.ps1`](windows/CyberPatriot_Server2022.ps1) | Windows Server 2022 | Administrator PowerShell (see below) |
+| [`windows/CyberPatriot_Windows11.ps1`](windows/CyberPatriot_Windows11.ps1) | Windows 11 (also Windows 10) | Administrator PowerShell (see below) |
 
 ## Before you run anything
 
@@ -35,23 +36,31 @@ If the script came through Windows and you see `$'\r': command not found`, fix t
 sed -i 's/\r$//' cp_*.sh
 ```
 
-## Windows Server 2022
+## Windows Server 2022 / Windows 11
 
 In an **Administrator** PowerShell window:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-& "C:\CyberPatriot_Server2022.ps1"
+& "C:\CyberPatriot_Server2022.ps1"     # or C:\CyberPatriot_Windows11.ps1
 ```
 
-Option `15` is a read-only forensics helper, and option `17` applies the CIS Level 1 extras. Logs go to `C:\CP_Logs`, and
+Both have the same menu. Option `15` is a read-only forensics helper, and option `17` applies the CIS Level 1 extras (Server 2022 profile, or
+Windows 11 Enterprise profile).
+
+Windows 11 differences: Remote Desktop is turned **off** unless you say the README requires it (most Win11 keys score
+"Remote desktop sharing is turned off"). Accounts with a **blank password** are found and fixed. Each account is probed at most
+once per 30 minutes, and never the signed-in user, so re-running can't trip the lockout threshold. Exploit scripts like
+`shellshock-exploit.py` are found by name, and every other script in user folders is listed in
+`C:\CP_Logs\scripts_to_review.txt` to open by hand. Apps are updated in place with `winget`. Logs go to `C:\CP_Logs`, and
 quarantined files to `C:\CP_Quarantine`. Reboot afterwards: LSA protection and the SMB1 client change apply after a restart.
 
 ## Values worth knowing
 
 * Minimum password length: 12 on Linux (matches the answer keys) and 14 on Windows (CIS).
 * Lockout threshold on Windows is **5**. CIS wants 5 or fewer, and CyberPatriot penalizes anything below 5.
-* SSH (Linux) and Remote Desktop (Windows) are **kept by default**, because removing a required one is a penalty.
+* SSH (Linux) and Remote Desktop (Server 2022) are **kept by default**, because removing a required one is a penalty.
+  On Windows 11, Remote Desktop defaults to off.
 * Files inside kept shares and FTP folders are never deleted (deleting business files is a penalty).
 
 ## Testing
@@ -60,7 +69,7 @@ quarantined files to `C:\CP_Quarantine`. Reboot afterwards: LSA protection and t
   answer-key vulnerabilities planted. They pass 65/65 independent checks, and pass again on a second run (safe to re-run).
   auditd and AppArmor can't run inside containers, and Mint's `mintupdate-automation` only exists on real Mint, so check
   those on a real VM.
-* **Windows:** every section was run in a sandbox that redirects registry writes and records system changes, while
+* **Windows (both scripts):** every section was run in a sandbox that redirects registry writes and records system changes, while
   keeping each real cmdlet's parameter checks. It produced zero errors, and PSScriptAnalyzer reports no findings.
   It has not been run on a real Windows Server 2022 machine yet, so try it on a training VM first.
 

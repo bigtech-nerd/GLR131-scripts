@@ -623,7 +623,8 @@ function Invoke-Software {
     if ([string]::IsNullOrWhiteSpace($ProhibitedRx)) { Err 'Internal error: prohibited-software list is empty (an empty pattern matches EVERYTHING). Aborting this step.'; return }
     $keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
             'Registry::HKEY_USERS\*\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
-    $found = Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and $_.DisplayName -match $ProhibitedRx }
+    # SystemComponent=1 entries are hidden MSI sub-parts (e.g. 10+ "Python 3.x ..." pieces) - uninstall the parent product instead
+    $found = Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and $_.SystemComponent -ne 1 -and $_.DisplayName -match $ProhibitedRx }
     foreach ($a in $found) {
         Write-Host "`n$($a.DisplayName) $($a.DisplayVersion)  [$($a.InstallLocation)]" -ForegroundColor Yellow
         if (-not (Ask "Uninstall $($a.DisplayName)? (no if the README requires it)")) { continue }
