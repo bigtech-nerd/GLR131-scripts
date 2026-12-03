@@ -9,6 +9,7 @@ Round 2 vulnerability lists is covered (except the forensics answers).
 | [`linux/cp_debian12_harden.sh`](linux/cp_debian12_harden.sh) | Debian 12 (bookworm) | `sudo bash cp_debian12_harden.sh` |
 | [`linux/cp_mint21_harden.sh`](linux/cp_mint21_harden.sh) | Linux Mint 21 (Ubuntu 22.04 base) | `sudo bash cp_mint21_harden.sh` |
 | [`linux/cp_ubuntu_harden.sh`](linux/cp_ubuntu_harden.sh) | Ubuntu 22.04 / 24.04 | `sudo bash cp_ubuntu_harden.sh` |
+| [`freebsd/cp19_freebsd_harden.sh`](freebsd/cp19_freebsd_harden.sh) | FreeBSD 13 / 14 | `su -` then `sh cp19_freebsd_harden.sh` |
 | [`windows/CP19_Server2022.ps1`](windows/CP19_Server2022.ps1) | Windows Server 2022 | Administrator PowerShell (see below) |
 | [`windows/CP19_Windows11.ps1`](windows/CP19_Windows11.ps1) | Windows 11 (also Windows 10) | Administrator PowerShell (see below) |
 
@@ -60,6 +61,31 @@ If the script came through Windows and you see `$'\r': command not found`, fix t
 ```bash
 sed -i 's/\r$//' cp_*.sh
 ```
+
+## FreeBSD
+
+New to FreeBSD? Read **[`freebsd/FreeBSD-primer.md`](freebsd/FreeBSD-primer.md)** first. It covers the five big differences
+from Linux, a Linux-to-FreeBSD command cheat sheet, where every config file lives, and how each scoring category maps
+to FreeBSD.
+
+```sh
+su -
+sh cp19_freebsd_harden.sh       # plain POSIX sh: FreeBSD has no bash by default
+```
+
+The FreeBSD script has the same style of menu, with FreeBSD tools behind it:
+
+* users and admins via `pw` and group `wheel`
+* passwords via `pam_passwdqc` (14+ characters) and `login.conf` (90-day expiry)
+* services via `rc.conf`/`sysrc`, with sendmail fully off unless mail is required
+* SSH hardening with blacklistd against brute force
+* the `pf` or `ipfw` firewall (asked, per the README)
+* sysctl hardening, including **ASLR, which is off by default on FreeBSD**
+* `freebsd-update` + `pkg upgrade` + `pkg audit`, with daily automatic checks
+* games and file-sharing tools found by package category (`games/`, `net-p2p/`)
+* backdoor hunting with `sockstat`, crontabs, `/usr/local/etc/rc.d`, inetd and `pkg check -s`
+* `toor` (FreeBSD's spare root account) kept but with no usable password
+* verification by scoring category
 
 ## Windows Server 2022 / Windows 11
 
@@ -131,6 +157,11 @@ summary, so you can see where points are still missing.
   Each script is run twice (safe to re-run), and every menu item is also run **on its own** in reverse order, to catch
   steps that depend on another step having run first. auditd, AppArmor, time sync and snap can't run inside containers,
   and Mint's `mintupdate-automation` only exists on real Mint, so check those on a real VM.
+* **FreeBSD:** ShellCheck (strict POSIX `sh`) and `dash` report no problems. Every config-file edit is unit-tested on
+  FreeBSD-format samples (`freebsd/tests/test_helpers.sh`: login.conf, pam.d/passwd, smb4.conf, my.cnf, crontabs,
+  hosts, `pkg`/`sockstat` output). All tests pass under four awk implementations, including BWK awk (the one FreeBSD
+  ships), and each edit is run twice to confirm re-runs don't duplicate anything. It has **not yet run on a real
+  FreeBSD machine**, so try it on a FreeBSD VM first.
 * **Windows (both scripts):** every section was run in a sandbox that redirects registry writes and records system
   changes, while keeping each real cmdlet's parameter checks. That covers the script's own startup, forensics prompt and
   menu loop (option `A`, an invalid choice, `Q`), and every menu item on its own. Windows Update was tested against a
