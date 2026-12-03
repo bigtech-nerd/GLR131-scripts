@@ -89,6 +89,10 @@ The FreeBSD script has the same style of menu, with FreeBSD tools behind it:
 
 ## Windows Server 2022 / Windows 11
 
+Newer to Windows? Read **[`windows/Windows-primer.md`](windows/Windows-primer.md)** first. It covers how to run
+the script, where every setting lives (with the Linux equivalent), how to fix each scored item by hand, the
+penalties to avoid, and forensics one-liners.
+
 In an **Administrator** PowerShell window:
 
 ```powershell
