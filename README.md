@@ -121,13 +121,21 @@ summary, so you can see where points are still missing.
 
 * **Linux:** all three scripts were run end-to-end in Debian 12, Mint-like and Ubuntu 22.04 containers with systemd,
   with the answer-key vulnerabilities planted. The planted items included unauthorized and hidden UID-0 users, netcat and
-  Python backdoors, a trojaned package binary, `ld.so.preload`, a rogue timer, media files, and weak MySQL accounts.
-  The Debian and Mint scripts also pass their checks on a second run, so they're safe to re-run.
-  auditd and AppArmor can't run inside containers, snap doesn't run in them either, and Mint's `mintupdate-automation`
-  only exists on real Mint, so check those on a real VM.
-* **Windows (both scripts):** every section was run in a sandbox that redirects registry writes and records system changes, while
-  keeping each real cmdlet's parameter checks. Windows Update was tested against a fake update service, and WMI
-  persistence and the hosts file against planted examples. It produced zero errors, and PSScriptAnalyzer reports no findings.
+  Python backdoors, a trojaned package binary, `ld.so.preload`, a rogue timer, media files, weak MySQL/PostgreSQL logins,
+  an NFS export and nginx/Postfix misconfigurations. Each run also confirms the machine **still works afterwards**:
+  * the user can still SSH in with the new password, and sudo works
+  * apt works and no package is left broken
+  * login shells start clean, and no service newly fails
+  * cron and DNS work, and LibreOffice starts
+
+  Each script is run twice (safe to re-run), and every menu item is also run **on its own** in reverse order, to catch
+  steps that depend on another step having run first. auditd, AppArmor, time sync and snap can't run inside containers,
+  and Mint's `mintupdate-automation` only exists on real Mint, so check those on a real VM.
+* **Windows (both scripts):** every section was run in a sandbox that redirects registry writes and records system
+  changes, while keeping each real cmdlet's parameter checks. That covers the script's own startup, forensics prompt and
+  menu loop (option `A`, an invalid choice, `Q`), and every menu item on its own. Windows Update was tested against a
+  fake update service, and IIS, web shells, WMI persistence, the hosts file and weak folder permissions against planted
+  examples. It produced zero errors, and PSScriptAnalyzer reports no findings.
   Neither has been run on a real Windows Server 2022 or Windows 11 machine yet, so try each on a training VM first.
 
 Use these only on CP19 images or other systems you are authorized to administer.

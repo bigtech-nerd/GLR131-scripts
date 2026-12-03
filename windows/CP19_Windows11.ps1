@@ -1305,6 +1305,11 @@ function Invoke-CIS {
         SeTakeOwnershipPrivilege        = '*S-1-5-32-544'                       # 2.2.39
     }
     if (Get-Service vmms -ErrorAction SilentlyContinue) { $rights['SeCreateSymbolicLinkPrivilege'] += ',*S-1-5-83-0' }   # Hyper-V VMs
+    # A README-required file share needs standard users to log on over the network (CIS's value would block them)
+    if (Get-SmbShare -ErrorAction SilentlyContinue | Where-Object { -not $_.Special -and $_.Name -notmatch '^(ADMIN|IPC|print)\$$|^[A-Z]\$$' }) {
+        $rights['SeNetworkLogonRight'] += ',*S-1-5-11'
+        Warn 'This PC shares folders: "Access this computer from the network" keeps Authenticated Users so the shares keep working.'
+    }
     if ($script:KeepIIS) { $rights['SeImpersonatePrivilege'] += ',*S-1-5-32-568' }   # IIS_IUSRS
     foreach ($k in @($rights.Keys)) {
         $want = @($rights[$k] -split ',' | Where-Object { $_ })
@@ -1593,12 +1598,11 @@ while ($true) {
    3) Set passwords                         11) Prohibited software
    4) Account policy (password, lockout)    12) Prohibited files (media, passwords, archives)
    5) Local policy (audit, rights, options) 13) Windows Update + app versions
-   6) Firewall, Defender, SmartScreen, SMB1, AutoPlay  14) Verification
-   7) Remote Desktop (off / NLA) + Remote Assistance  15) Forensics helper (read-only)
+   6) Firewall, Defender, SmartScreen, SMB1 14) Verification
+   7) Remote Desktop (off/NLA), Remote Asst 15) Forensics helper (read-only)
    8) Shares (review / remove)              16) Create a required share
-                                            17) CIS benchmark extras (L1)
-  18) Browsers + LibreOffice security       19) Extra malware checks (web shells, hosts, WMI, sethc, Defender)
-  20) File permission audit (OS permissions)
+  18) Browsers + LibreOffice security       17) CIS benchmark extras (L1)
+  20) File permission audit (OS perms)      19) Extra malware checks (web shells, hosts, WMI, sethc, Defender)
    A) Run everything in recommended order    Q) Quit
 '@
     switch ((Read-Host 'Choice').ToLower()) {

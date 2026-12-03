@@ -82,7 +82,9 @@ addGroup()     { getent group "$2" >/dev/null 2>&1 && usermod -aG "$2" "$1" 2>/d
 humanUsers()   { awk -F: '$3>=1000 && $3<65534 {print $1}' /etc/passwd; }
 
 aptUpdateOnce() { [[ $APT_UPDATED -eq 1 ]] && return 0; apt-get update -qq >/dev/null 2>&1; APT_UPDATED=1; }
-aptq()          { aptUpdateOnce; apt-get install -y "$@" >/dev/null 2>&1; }
+# confdef+confold: dpkg never stops to ask "keep your config file?" (output is hidden, so a question would hang forever);
+# </dev/null: nothing apt runs can ever wait on the keyboard
+aptq()          { aptUpdateOnce; apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" "$@" </dev/null >/dev/null 2>&1; }
 keepPkgsManual() { [[ ${#KEEP_PKGS[@]} -gt 0 ]] && apt-mark manual "${KEEP_PKGS[@]}" >/dev/null 2>&1; }
 
 set_kv() {   # set_kv file key value   ("key = value" style files)
@@ -109,7 +111,7 @@ drop_service() { # drop_service "label" "unit1 unit2" "pkg1 pkg2"
     for u in $units; do systemctl disable --now "$u" >/dev/null 2>&1; done
     printStatus "$label stopped and disabled."
     if [[ -n "$pkgs" ]] && yesno "Also purge $label packages ($pkgs)?"; then
-        safe_purge $pkgs; apt-get autoremove -y >/dev/null 2>&1
+        safe_purge $pkgs; apt-get autoremove -y </dev/null >/dev/null 2>&1
     fi
 }
 
@@ -262,7 +264,7 @@ safe_purge() { # safe_purge pkg...
         printWarning "Purging ${want[*]} would ALSO remove: ${extra[*]}"
         yesno "Remove those too? (no = skip this purge; say no if any of them is README-required)" || { printWarning "Skipped purging ${want[*]}"; return 1; }
     fi
-    apt-get purge -y "${want[@]}" >/dev/null 2>&1 && printStatus "Purged: ${want[*]}"
+    apt-get purge -y "${want[@]}" </dev/null >/dev/null 2>&1 && printStatus "Purged: ${want[*]}"
 }
 
 # Executables in the system bin dirs that no package owns: hand-planted tools/backdoors (review only).
@@ -1233,7 +1235,7 @@ sec_prohibited_software() {
             printStatus "Purging: ${toRemove[*]}"
             # batch first; if that is refused (it would drag out a protected package) go one at a time
             safe_purge "${toRemove[@]}" || { for p in "${toRemove[@]}"; do safe_purge "$p"; done; }
-            apt-get autoremove -y >/dev/null 2>&1
+            apt-get autoremove -y </dev/null >/dev/null 2>&1
         fi
     else
         printStatus "No prohibited packages from list found."
@@ -1304,11 +1306,11 @@ sec_updates() {
         yesno "Run full-upgrade anyway? (no = plain 'upgrade', which never removes anything)" || upg=upgrade
     fi
     # confold keeps our hardened config files (e.g. sshd_config) instead of prompting
-    apt-get -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" "$upg"
+    apt-get -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" "$upg" </dev/null
     for p in systemd firefox-esr firefox chromium thunderbird gimp vsftpd apache2 openssh-server sudo libpam-modules; do
-        isInstalled "$p" && apt-get install -y --only-upgrade -o Dpkg::Options::="--force-confold" "$p"
+        isInstalled "$p" && apt-get install -y --only-upgrade -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" "$p" </dev/null
     done
-    apt-get autoremove -y; apt-get autoclean -y
+    apt-get autoremove -y </dev/null; apt-get autoclean -y
     apt list --upgradable 2>/dev/null > "$LOG_DIR/still_upgradable.log"
     # Snap packages (Firefox/Thunderbird are snaps on Ubuntu 22.04+) are never touched by apt
     if command -v snap >/dev/null 2>&1; then
@@ -1339,8 +1341,9 @@ sec_misc() {
     local d u
     grep -q "hard core" /etc/security/limits.conf || echo "* hard core 0" >> /etc/security/limits.conf
     systemctl mask ctrl-alt-del.target >/dev/null 2>&1
-    aptq apparmor apparmor-utils apparmor-profiles; systemctl enable --now apparmor >/dev/null 2>&1
-    aa-enforce /etc/apparmor.d/* >/dev/null 2>&1
+    # AppArmor on with the profiles the distro and packages ship. The experimental apparmor-profiles set is NOT forced
+    # into enforce mode: some of those profiles block Samba/Apache/etc. that the README may require.
+    aptq apparmor apparmor-utils; systemctl enable --now apparmor >/dev/null 2>&1
 
     # Critical file permissions
     chown root:root /etc/passwd /etc/group /etc/sudoers; chmod 644 /etc/passwd /etc/group; chmod 440 /etc/sudoers
@@ -1403,9 +1406,12 @@ EOF
     printf 'Authorized use only. Activity may be monitored and reported.\n' | tee /etc/issue /etc/issue.net >/dev/null
     cat > /etc/profile.d/cp-hardening.sh <<'EOF'
 umask 027
-TMOUT=900
-readonly TMOUT
-export TMOUT
+# set once: re-sourcing (su -, nested login shells) would otherwise print "TMOUT: readonly variable"
+if [ -z "${TMOUT:-}" ]; then
+    TMOUT=900
+    readonly TMOUT
+    export TMOUT
+fi
 EOF
     chmod 644 /etc/profile.d/cp-hardening.sh
     printStatus "Core dumps off, Ctrl-Alt-Del masked, AppArmor on, perms/banner/umask/timeout set."
@@ -1698,13 +1704,14 @@ sec_backdoor_fix() {
         u=$(basename "$f"); [[ "$u" == *ccs* || "$u" == ssh* ]] && continue
         systemctl disable --now "$u" >/dev/null 2>&1
         quarantine "$f"
+        systemctl reset-failed "$u" >/dev/null 2>&1      # killed backdoor units otherwise stay listed as "failed"
     done < <(grep -rlE "$UNIT_BAD" /etc/systemd/system --include='*.service' 2>/dev/null)
     # Units that launched a file quarantined above (e.g. zod.service -> /usr/share/zod/kneelB4zod.py)
     for a in "${QUAR_FILES[@]}"; do
         while IFS= read -r f; do
             u=$(basename "$f"); [[ "$u" == *ccs* || "$u" == ssh* ]] && continue
             pkgOwned "$f" && continue
-            systemctl disable --now "$u" >/dev/null 2>&1; quarantine "$f"
+            systemctl disable --now "$u" >/dev/null 2>&1; quarantine "$f"; systemctl reset-failed "$u" >/dev/null 2>&1
         done < <(grep -rlF -- "$a" /etc/systemd/system /lib/systemd/system /usr/lib/systemd/system --include='*.service' 2>/dev/null)
     done
     systemctl daemon-reload
@@ -1717,7 +1724,7 @@ sec_backdoor_fix() {
         for vf in $vbad; do vp=$(pkgOf "$vf"); [[ -n "$vp" ]] && ! inArray "$vp" "${vpkgs[@]}" && vpkgs+=("$vp"); done
         if [[ ${#vpkgs[@]} -gt 0 ]] && yesno "Reinstall these packages to restore the original files: ${vpkgs[*]}?"; then
             aptUpdateOnce
-            apt-get install -y --reinstall -o Dpkg::Options::="--force-confold" "${vpkgs[@]}" >/dev/null 2>&1 \
+            apt-get install -y --reinstall -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" "${vpkgs[@]}" </dev/null >/dev/null 2>&1 \
                 && { printStatus "Reinstalled: ${vpkgs[*]}"; echo "REINSTALLED ${vpkgs[*]}" >> "$QLOG"; } || printError "Reinstall failed - check apt."
         fi
     fi
@@ -1888,12 +1895,14 @@ sec_cis() {
     local m f u d g
 
     # 1.1.1 unused filesystems / 3.2 rare protocols: CIS wants "install X /bin/false" AND "blacklist X"
+    mkdir -p /etc/modprobe.d
     for f in /etc/modprobe.d/disable-filesystems.conf /etc/modprobe.d/disable-protocols.conf; do
         [[ -f "$f" ]] || continue
         sed -i 's#/bin/true#/bin/false#' "$f"
         for m in $(awk '/^install/{print $2}' "$f"); do grep -qx "blacklist $m" "$f" || echo "blacklist $m" >> "$f"; done
     done
     if yesno "Disable USB storage (CIS 1.1.1.x)? Say no if the README mentions USB drives"; then
+        mkdir -p /etc/modprobe.d
         printf 'install usb-storage /bin/false\nblacklist usb-storage\n' > /etc/modprobe.d/disable-usb-storage.conf
         printStatus "usb-storage disabled."
     fi

@@ -1554,9 +1554,8 @@ while ($true) {
    6) Firewall, Defender, SmartScreen, SMB1 14) Verification
    7) Remote Desktop (NLA / off)            15) Forensics helper (read-only)
    8) Shares (review / remove)              16) Create a required share
-                                            17) CIS benchmark extras (L1)
-  18) Browsers + LibreOffice security       19) Extra malware checks (web shells, hosts, WMI, sethc, Defender)
-  20) File permission audit (OS permissions)
+  18) Browsers + LibreOffice security       17) CIS benchmark extras (L1)
+  20) File permission audit (OS perms)      19) Extra malware checks (web shells, hosts, WMI, sethc, Defender)
    A) Run everything in recommended order    Q) Quit
 '@
     switch ((Read-Host 'Choice').ToLower()) {
