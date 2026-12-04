@@ -91,7 +91,8 @@ The FreeBSD script has the same style of menu, with FreeBSD tools behind it:
 
 Newer to Windows? Read **[`windows/Windows-primer.md`](windows/Windows-primer.md)** first. It covers how to run
 the script, where every setting lives (with the Linux equivalent), how to fix each scored item by hand, the
-penalties to avoid, and forensics one-liners.
+penalties to avoid, and forensics one-liners. **[`windows/CP19-coverage.md`](windows/CP19-coverage.md)** maps every
+Windows item from the CP-19 Intro, Round 1 and Round 2 images to the menu item that fixes it.
 
 In an **Administrator** PowerShell window:
 
@@ -116,6 +117,8 @@ When the README requires IIS, **directory browsing is turned off** server-wide, 
 that turns it back on. The IIS version header is also hidden. RDP **network level authentication** is set even when Remote
 Desktop is turned off.
 
+Both scripts **read the authorized administrators and users from the README** and ask you to confirm them, so a typo
+can't make the script offer to delete a real user. The README and forensics-question files are never offered for deletion.
 Both scripts find accounts with a **blank password**. Each account is probed at most once per 30 minutes, and never the
 signed-in user, so re-running can't trip the lockout threshold. Exploit scripts like `shellshock-exploit.py` are found by
 name, and every other script in user folders is listed in `C:\CP_Logs\scripts_to_review.txt` to open by hand.

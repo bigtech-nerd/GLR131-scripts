@@ -189,11 +189,63 @@ function Import-SecPolicy($Lines, $Areas) {
 }
 
 # ------------------------------------------------------------ README answers
+# Read the authorized administrators / users from the README so nobody has to type them (a typo would make the
+# script offer to delete a real user). The README is an HTML page, usually opened from a desktop shortcut.
+function Find-ReadmeFile {
+    $cands = @()
+    foreach ($d in @(Get-ChildItem 'C:\Users\*\Desktop', 'C:\Users\Public\Desktop' -Directory -Force -ErrorAction SilentlyContinue)) {
+        foreach ($f in Get-ChildItem -LiteralPath $d.FullName -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '(?i)readme' }) {
+            if ($f.Extension -eq '.url') {
+                $u = (Get-Content -LiteralPath $f.FullName -ErrorAction SilentlyContinue | Where-Object { $_ -match '^URL=' } | Select-Object -First 1) -replace '^URL=', ''
+                if ($u -match '^file:///?(.+)$') { $cands += [uri]::UnescapeDataString($Matches[1]).Replace('/', '\') }
+            } elseif ($f.Extension -eq '.lnk') {
+                try { $cands += (New-Object -ComObject WScript.Shell).CreateShortcut($f.FullName).TargetPath } catch {}
+            } elseif ($f.Extension -match '(?i)^\.(html?|txt)$') { $cands += $f.FullName }
+        }
+    }
+    $cands += @(Get-ChildItem 'C:\CyberPatriot', 'C:\CP19' -Filter '*readme*.htm*' -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    return @($cands | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique)
+}
+function Read-ReadmeUsers([string]$Path) {
+    $raw = Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue
+    if (-not $raw) { return $null }
+    $txt = [regex]::Replace($raw, '(?i)<br\s*/?>|</(p|div|li|h\d|tr|pre)>', "`n")
+    $txt = [regex]::Replace($txt, '<[^>]+>', '')
+    $txt = [System.Net.WebUtility]::HtmlDecode($txt)
+    $lines = @($txt -split "`r?`n" | ForEach-Object { $_.Trim() })
+    $nameRx = '^([A-Za-z][A-Za-z0-9._-]{0,31})(\s*\(you\))?$'
+    $admins = @(); $users = @(); $mode = ''
+    foreach ($l in $lines) {
+        if ($l -match '(?i)^authorized\s+administrators?\s*:?') { $mode = 'a'; continue }
+        if ($l -match '(?i)^authorized\s+users?\s*:?') { $mode = 'u'; continue }
+        if (-not $mode) { continue }
+        if ($l -eq '' -or $l -match '(?i)^password\s*:') { continue }
+        if ($l -match $nameRx) { if ($mode -eq 'a') { $admins += $Matches[1] } else { $users += $Matches[1] }; continue }
+        if ($mode -eq 'u' -and $users.Count -gt 0) { break }       # end of the user list
+        if ($mode -eq 'a' -and $admins.Count -gt 0) { $mode = '' }  # stray text after the admins
+    }
+    if (-not $admins -and -not $users) { return $null }
+    return [pscustomobject]@{ Admins = @($admins | Select-Object -Unique); Users = @($users | Select-Object -Unique); Path = $Path }
+}
+
 function Get-Users {
     if ($script:UsersAsked) {
         Write-Host "Standard users : $($script:AuthUsers -join ' ')"
         Write-Host "Administrators : $($script:AuthAdmins -join ' ')"
         if (-not (Ask 'Re-enter the lists?')) { return }
+    }
+    foreach ($rf in Find-ReadmeFile) {
+        $r = Read-ReadmeUsers $rf
+        if (-not $r) { continue }
+        Write-Host "`nFound in the README ($($r.Path)):" -ForegroundColor Cyan
+        Write-Host "  Administrators : $($r.Admins -join ' ')"
+        Write-Host "  Standard users : $($r.Users -join ' ')"
+        if (Ask 'Use these lists? (no = type them yourself; check the spelling against the README)') {
+            $script:AuthAdmins = @($r.Admins); $script:AuthUsers = @($r.Users); $script:UsersAsked = $true
+            Warn 'If the README asks you to CREATE a user, it is in these lists already; anyone missing will be created.'
+            return
+        }
+        break
     }
     $script:AuthUsers  = @(Split-List (Read-Host 'Authorized STANDARD users from the README (space separated)'))
     $script:AuthAdmins = @(Split-List (Read-Host 'Authorized ADMINISTRATORS from the README (include yourself and any admin you must create)'))
@@ -560,16 +612,38 @@ function Invoke-Shares {
         $q = "Is '$($s.Name)' REQUIRED by the README? (no = remove the share; files are NOT deleted)"
         if (Ask $q) {
             $script:KeptShares += $s.Path
-            $ev = Get-SmbShareAccess -Name $s.Name | Where-Object { $_.AccountName -match '^(Everyone|.*\\Guest|.*ANONYMOUS LOGON)$' }
-            if ($ev -and (Ask "Remove Everyone/Guest/Anonymous from '$($s.Name)' share permissions? (grant the right group first if needed)")) {
-                $g = Read-Host "Group/user to give access instead (e.g. 'Exec SMB Users', blank = none)"
-                if ($g) {
+            # "<name> SMB share permissions have been correctly configured": Everyone/Guest/Anonymous must not change files
+            $ev = @(Get-SmbShareAccess -Name $s.Name | Where-Object { $_.AccountName -match '^(Everyone|.*\\Guest|.*ANONYMOUS LOGON)$' })
+            if ($ev) {
+                Warn "'$($s.Name)' gives $(($ev | ForEach-Object { "$($_.AccountName)=$($_.AccessRight)" }) -join ', ')"
+                $c = Read-Host "Fix it: (R)ead-only for everyone [default] / give a specific (G)roup access instead / (K)eep as it is"
+                if ($c -match '^(g|group)$') {
+                    $g = Read-Host "Group or user to give access (e.g. 'Exec SMB Users')"
                     $r = Read-Host 'Right for it: Full / Change / Read [Change]'; if (-not $r) { $r = 'Change' }
-                    Grant-SmbShareAccess -Name $s.Name -AccountName $g -AccessRight $r -Force | Out-Null
+                    if ($g) { Grant-SmbShareAccess -Name $s.Name -AccountName $g -AccessRight $r -Force | Out-Null }
+                    foreach ($e in $ev) { Revoke-SmbShareAccess -Name $s.Name -AccountName $e.AccountName -Force | Out-Null }
+                    Grant-SmbShareAccess -Name $s.Name -AccountName 'Administrators' -AccessRight Full -Force -ErrorAction SilentlyContinue | Out-Null
+                    Ok "Share $($s.Name): $g=$r, Administrators=Full, Everyone/Guest removed."
+                } elseif ($c -notmatch '^(k|keep)$') {
+                    foreach ($e in $ev) { Revoke-SmbShareAccess -Name $s.Name -AccountName $e.AccountName -Force | Out-Null }
+                    Grant-SmbShareAccess -Name $s.Name -AccountName 'Everyone' -AccessRight Read -Force | Out-Null
+                    Grant-SmbShareAccess -Name $s.Name -AccountName 'Administrators' -AccessRight Full -Force -ErrorAction SilentlyContinue | Out-Null
+                    Ok "Share $($s.Name): Everyone=Read, Administrators=Full."
                 }
-                foreach ($e in $ev) { Revoke-SmbShareAccess -Name $s.Name -AccountName $e.AccountName -Force | Out-Null }
-                Ok "Share permissions on $($s.Name) updated."
             }
+            # Folder (NTFS) permissions behind the share: Everyone/Users/Guests must not be able to change or delete files
+            try {
+                $acl = Get-Acl -LiteralPath $s.Path -ErrorAction Stop
+                $w = @($acl.Access | Where-Object { $_.AccessControlType -eq 'Allow' -and -not $_.IsInherited -and "$($_.IdentityReference)" -match '^(Everyone|BUILTIN\\Users|BUILTIN\\Guests|NT AUTHORITY\\ANONYMOUS LOGON)$' -and "$($_.FileSystemRights)" -match 'FullControl|Modify|Write|Delete|ChangePermissions|TakeOwnership' })
+                if ($w -and (Ask "Folder $($s.Path) lets $(($w | ForEach-Object { "$($_.IdentityReference) [$($_.FileSystemRights)]" }) -join '; ') change files. Reduce them to read-only?")) {
+                    foreach ($rule in $w) {
+                        [void]$acl.RemoveAccessRuleSpecific($rule)
+                        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($rule.IdentityReference, 'ReadAndExecute', $rule.InheritanceFlags, $rule.PropagationFlags, 'Allow')))
+                    }
+                    Set-Acl -LiteralPath $s.Path -AclObject $acl -ErrorAction Stop
+                    Ok "Folder permissions on $($s.Path): Everyone/Users read-only."
+                }
+            } catch { Warn "Could not check folder permissions on $($s.Path): $($_.Exception.Message)" }
         } else {
             Remove-SmbShare -Name $s.Name -Force; Ok "Stopped sharing $($s.Name) (folder left in place)."
         }
@@ -643,7 +717,8 @@ function Invoke-Services {
         if ($s -and $s.StartType -eq 'Disabled') { Set-Service $n -StartupType Automatic -ErrorAction SilentlyContinue; Start-Service $n -ErrorAction SilentlyContinue; Ok "Re-enabled $n" }
     }
     if ($script:KeepFTP) { Set-IISFtp }
-    if ($script:KeepIIS) { Invoke-IISHardening; Warn 'IIS kept: also remove default/sample sites the README does not need.' }
+    if ($script:KeepIIS -or (Test-Path $AppCmd)) { Invoke-IISHardening }
+    if ($script:KeepIIS) { Warn 'IIS kept: also remove default/sample sites the README does not need.' }
 }
 
 function Invoke-Updates {
@@ -822,7 +897,8 @@ function Update-AppsDirect {
     $apps = @(
         @{ Name = 'Mozilla Firefox'; Match = '^Mozilla Firefox'; Signer = 'Mozilla Corporation'; Url = 'https://download.mozilla.org/?product=firefox-latest-ssl&os=win64&lang=en-US'; File = 'firefox-setup.exe'; Args = '/S' },
         @{ Name = 'Google Chrome'; Match = '^Google Chrome$'; Signer = 'Google LLC'; Url = 'https://dl.google.com/chrome/install/googlechromestandaloneenterprise64.msi'; File = 'chrome.msi'; Args = '' },
-        @{ Name = 'Notepad++'; Match = '^Notepad\+\+'; Signer = 'Notepad\+\+|Don HO'; Url = 'github:notepad-plus-plus/notepad-plus-plus:Installer\.x64\.exe$'; File = 'npp-setup.exe'; Args = '/S' }
+        @{ Name = 'Notepad++'; Match = '^Notepad\+\+'; Signer = 'Notepad\+\+|Don HO'; Url = 'github:notepad-plus-plus/notepad-plus-plus:Installer\.x64\.exe$'; File = 'npp-setup.exe'; Args = '/S' },
+        @{ Name = 'WinSCP'; Match = '^WinSCP'; Signer = 'Martin Prikryl'; Url = 'https://sourceforge.net/projects/winscp/files/latest/download'; File = 'winscp-setup.exe'; Args = '/VERYSILENT /NORESTART /ALLUSERS' }
     )
     $dir = Join-Path $env:TEMP 'cp_app_updates'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -850,7 +926,7 @@ function Update-AppsDirect {
         Ok "$($a.Name) updated (signed by $($sig.SignerCertificate.Subject))."
         Remove-Item $out -Force -ErrorAction SilentlyContinue
     }
-    Warn 'WinSCP, 7-Zip, LibreOffice and other apps: update with their own installer or Help > Check for updates.'
+    Warn '7-Zip, LibreOffice, OpenRocket and other apps: update with their own installer or Help > Check for updates.'
 }
 
 # IIS FTP server kept: anonymous logins only if the README wants them
@@ -1101,8 +1177,13 @@ function Invoke-Software {
             Move-ToQuarantine $f.FullName
         }
     }
-    # Folders of known portable junk (GooseDesktop ships as a folder of files)
-    foreach ($d in Get-ChildItem 'C:\Users\*\*', 'C:\Users\*\*\*', 'C:\', 'C:\ProgramData' -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '(?i)goose|ccleaner|tini|netcat|nmap|wireshark|brutus|cain' }) {
+    # Portable tools ship as folders (C:\hashcat-6.2.6, C:\HFS, SpaceCadetPinball, GooseDesktop...): match folder
+    # names against the same prohibited list. Program Files is left to the uninstallers above.
+    $fRoots = @('C:\Users\*\*', 'C:\Users\*\*\*', 'C:\Users\*\*\*\*', 'C:\', 'C:\ProgramData', 'C:\Tools')
+    $folders = Get-ChildItem $fRoots -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notmatch '(?i)\\AppData\\|^C:\\(Windows|Program Files|Program Files \(x86\)|ProgramData\\Microsoft)(\\|$)' -and
+                       ($_.Name -match $ProhibitedRx -or $_.Name -match '(?i)^(netcat|nc|ncat|tini|brutus|cain|hashcat.*|hfs.*|pinball.*|spacecadet.*|sharphound.*|bloodhound.*|mimikatz.*)$') }
+    foreach ($d in ($folders | Sort-Object FullName -Unique)) {
         if (Ask "Folder $($d.FullName) looks like prohibited software. Quarantine the whole folder?") {
             Get-Process | Where-Object { $_.Path -like "$($d.FullName)\*" } | Stop-Process -Force -ErrorAction SilentlyContinue
             Move-ToQuarantine $d.FullName
@@ -1114,6 +1195,8 @@ function Invoke-Files {
     Step 'PROHIBITED FILES'
     $skip = @($script:KeptShares + (Get-SmbShare | Where-Object { $_.Name -notmatch '^(ADMIN\$|IPC\$|[A-Z]\$|print\$)$' } | ForEach-Object { $_.Path })) | Where-Object { $_ } | Sort-Object -Unique
     function Test-InShare($p) { foreach ($s in $skip) { if ($p -like "$s\*") { return $true } }; return $false }
+    # The README lists passwords and forensics questions hold answers: never offer them (or the scoring client) for deletion
+    function Test-Protected($p) { return ($p -match '(?i)readme|forensic|\\(CyberPatriot|CCS|CP19)\\|scoring ?report') }
     $media = 'mp3', 'mp4', 'wav', 'wma', 'ogg', 'flac', 'aac', 'm4a', 'avi', 'mkv', 'mov', 'wmv', 'flv', 'mpg', 'mpeg', 'm4v', '3gp', 'webm', 'mid', 'midi'
     $mf = Get-ChildItem 'C:\Users' -Recurse -File -Force -ErrorAction SilentlyContinue |
           Where-Object { $media -contains $_.Extension.TrimStart('.').ToLower() -and $_.FullName -notmatch '(?i)\\AppData\\' }
@@ -1121,27 +1204,31 @@ function Invoke-Files {
     if ($mf) {
         $mf | Group-Object DirectoryName | ForEach-Object { '{0,4}  {1}' -f $_.Count, $_.Name }
         if (Ask 'Delete these media files (no if the README says any are work files)?') {
-            foreach ($f in $mf) { if (Test-InShare $f.FullName) { Warn "Inside a share, NOT deleted: $($f.FullName)"; continue }; Remove-Item -LiteralPath $f.FullName -Force; Ok "Deleted $($f.FullName)" }
+            foreach ($f in $mf) { if (Test-Protected $f.FullName) { continue }; if (Test-InShare $f.FullName) { Warn "Inside a share, NOT deleted: $($f.FullName)"; continue }; Remove-Item -LiteralPath $f.FullName -Force; Ok "Deleted $($f.FullName)" }
         }
     } else { Ok 'No media files under C:\Users.' }
 
     # Plain-text files with passwords ("Removed plain text file with passwords in it")
     Write-Host "`nText files mentioning passwords:" -ForegroundColor Yellow
-    $txt = Get-ChildItem 'C:\Users', 'C:\inetpub', 'C:\ftp', 'C:\Shares' -Recurse -File -Force -Include *.txt, *.csv, *.log, *.ini, *.xml, *.conf, *.cfg, *.bak, *.rtf -ErrorAction SilentlyContinue |
+    # every data folder on C: (not Windows / Program Files), so a password list in a share or C:\Backup is found too
+    $dataRoots = @('C:\Users') + @(Get-ChildItem 'C:\' -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notmatch '^(Users|Windows|Program Files|Program Files \(x86\)|\$Recycle\.Bin|System Volume Information|Recovery|PerfLogs|Config\.Msi|\$WinREAgent|ProgramData)$' } | ForEach-Object { $_.FullName })
+    $txt = Get-ChildItem -LiteralPath $dataRoots -Recurse -File -Force -Include *.txt, *.csv, *.log, *.ini, *.xml, *.conf, *.cfg, *.bak, *.rtf -ErrorAction SilentlyContinue |
            Where-Object { $_.FullName -notmatch '(?i)\\AppData\\' -and $_.Length -lt 5MB }
     $hits = $txt | Where-Object { Select-String -LiteralPath $_.FullName -Pattern 'password|passwd|pwd\s*[:=]|credit card|ssn|social security' -Quiet -ErrorAction SilentlyContinue }
-    foreach ($h in $hits) {
+    foreach ($h in @($hits | Where-Object { -not (Test-Protected $_.FullName) })) {
         Write-Host "  $($h.FullName)"
         Get-Content -LiteralPath $h.FullName -TotalCount 5 -ErrorAction SilentlyContinue | ForEach-Object { "      $_" }
-        if (Test-InShare $h.FullName) { Warn '  Inside a share - review only (deleting business files from a share is a penalty).'; continue }
-        if (Ask '  Delete this file?') { Remove-Item -LiteralPath $h.FullName -Force; Ok "Deleted $($h.FullName)" }
+        $q = '  Delete this file?'
+        if (Test-InShare $h.FullName) { $q = '  This file is INSIDE A SHARE. Delete it only if it is clearly a list of passwords (not a business document). Delete?' }
+        if (Ask $q) { Remove-Item -LiteralPath $h.FullName -Force; Ok "Deleted $($h.FullName)" }
     }
 
     # Exploit / attack scripts (CP19 Windows 11 "Remove shellshock exploit script": C:\Users\sofia\Downloads\shellshock-exploit.py)
     Write-Host "`nScripts that look like exploits or backdoors:" -ForegroundColor Yellow
     $scr = Get-ChildItem 'C:\Users' -Recurse -File -Force -Include *.py, *.sh, *.ps1, *.psm1, *.bat, *.cmd, *.vbs, *.js, *.pl, *.rb, *.php, *.hta -ErrorAction SilentlyContinue |
            Where-Object { $_.FullName -notmatch '(?i)\\AppData\\' -and $_.Length -lt 2MB }
-    foreach ($f in $scr) {
+    foreach ($f in @($scr | Where-Object { -not (Test-Protected $_.FullName) })) {
         if ($f.Name -notmatch '(?i)exploit|shellshock|payload|revshell|reverse|backdoor|keylog|hack|crack|bind.?shell|rootkit') { continue }
         if (Test-InShare $f.FullName) { Warn "Inside a share - review only: $($f.FullName)"; continue }
         Write-Host "  $($f.FullName)"
@@ -1162,7 +1249,7 @@ function Invoke-Files {
            Where-Object { $_.FullName -notmatch '(?i)\\(AppData|Windows|Program Files|Program Files \(x86\)|ProgramData\\Microsoft)\\' -and
                           $_.Name -match '(?i)crack|hack|brutus|hydra|darknet|exploit|keylog|\brat\b|nmap|wireshark|metasploit|\bcain\b|ripper|hashcat|ophcrack|pyrdp|backdoor|payload|revshell|webshell|torrent|mimikatz|sharphound|bloodhound|rubeus|powerview|kerbrute|lazagne|seatbelt|winpeas|impacket|\bhfs\b' }
     foreach ($a in $arc) {
-        if (Test-InShare $a.FullName) { continue }
+        if ((Test-InShare $a.FullName) -or (Test-Protected $a.FullName)) { continue }
         if (Ask "Delete $($a.FullName)?") { Remove-Item -LiteralPath $a.FullName -Force; Ok "Deleted $($a.FullName)" }
     }
 }
