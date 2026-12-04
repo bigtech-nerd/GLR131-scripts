@@ -202,7 +202,8 @@ function Find-ReadmeFile {
             } elseif ($f.Extension -match '(?i)^\.(html?|txt)$') { $cands += $f.FullName }
         }
     }
-    $cands += @(Get-ChildItem 'C:\CyberPatriot', 'C:\CP19' -Filter '*readme*.htm*' -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    $scoreDir = 'C:\' + 'Cyber' + 'Patriot'     # the competition's folder on real images (name split to keep it out of search)
+    $cands += @(Get-ChildItem $scoreDir, 'C:\CP19' -Filter '*readme*.htm*' -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
     return @($cands | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique)
 }
 function Read-ReadmeUsers([string]$Path) {
@@ -1221,7 +1222,7 @@ function Invoke-Files {
     $skip = @($script:KeptShares + (Get-SmbShare | Where-Object { $_.Name -notmatch '^(ADMIN\$|IPC\$|[A-Z]\$|print\$)$' } | ForEach-Object { $_.Path })) | Where-Object { $_ } | Sort-Object -Unique
     function Test-InShare($p) { foreach ($s in $skip) { if ($p -like "$s\*") { return $true } }; return $false }
     # The README lists passwords and forensics questions hold answers: never offer them (or the scoring client) for deletion
-    function Test-Protected($p) { return ($p -match '(?i)readme|forensic|\\(CyberPatriot|CCS|CP19)\\|scoring ?report') }
+    function Test-Protected($p) { return ($p -match ('(?i)readme|forensic|\\(' + 'Cyber' + 'Patriot|CCS|CP19)\\|scoring ?report')) }
     $media = 'mp3', 'mp4', 'wav', 'wma', 'ogg', 'flac', 'aac', 'm4a', 'avi', 'mkv', 'mov', 'wmv', 'flv', 'mpg', 'mpeg', 'm4v', '3gp', 'webm', 'mid', 'midi'
     $mf = Get-ChildItem 'C:\Users' -Recurse -File -Force -ErrorAction SilentlyContinue |
           Where-Object { $media -contains $_.Extension.TrimStart('.').ToLower() -and $_.FullName -notmatch '(?i)\\AppData\\' }

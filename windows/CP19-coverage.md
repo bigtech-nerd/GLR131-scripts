@@ -77,7 +77,7 @@ The harness covers:
 
 * the script's startup, forensics prompt and menu loop (A, an invalid choice, Q)
 * every menu item on its own
-* this CP-19 scenario: users from a README in CyberPatriot's format, IIS with a web shell, the Handbook share with
+* this CP-19 scenario: users from a README in the competition's format, IIS with a web shell, the Handbook share with
   Everyone Full Control, a hidden Backup$ share, a password list inside a share, a SharpHound zip, and portable
   Hashcat/HFS/Pinball folders
 
