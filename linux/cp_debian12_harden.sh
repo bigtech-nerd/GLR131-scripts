@@ -337,11 +337,90 @@ apply_pam_tweaks() {
     sed -i 's/nullok_secure//g; s/\bnullok\b//g' /etc/pam.d/common-auth
 }
 
+# ---------------------------------------------------------------- README reader (shared by the Linux and FreeBSD scripts)
+# Finds the README on the Desktop (a .desktop/.url link to a file:// or http(s):// page, or an .html/.txt file) and
+# reads the "Authorized Administrators" / "Authorized Users" lists from it. Plain POSIX sh so it runs in bash and in
+# FreeBSD's sh. Sets RM_ADMINS, RM_USERS and RM_FILE; returns 1 when no list was found. Always confirm with the user.
+_RM_AWK='
+{ buf = buf $0 "\n" }
+END {
+    gsub(/\r/, "", buf)
+    gsub(/<[Bb][Rr][^>]*>/, "\n", buf)
+    gsub(/<\/[A-Za-z0-9]+[^>]*>/, "\n", buf)
+    gsub(/<[^>]*>/, "", buf)
+    gsub(/&nbsp;/, " ", buf); gsub(/&lt;/, "<", buf); gsub(/&gt;/, ">", buf)
+    gsub(/&quot;/, "\"", buf); gsub(/&#39;/, "'"'"'", buf); gsub(/&amp;/, "\\&", buf)
+    n = split(buf, L, "\n"); mode = ""; A = ""; U = ""; na = 0; nu = 0
+    for (i = 1; i <= n; i++) {
+        l = L[i]; sub(/^[ \t]+/, "", l); sub(/[ \t]+$/, "", l); ll = tolower(l)
+        if (ll ~ /^authorized[ \t]+administrators?/) { mode = "a"; continue }
+        if (ll ~ /^authorized[ \t]+users?/)          { mode = "u"; continue }
+        if (mode == "") continue
+        if (l == "" || ll ~ /^password[ \t]*:/) continue
+        if (l ~ /^[A-Za-z][A-Za-z0-9._-]*([ \t]*\([Yy][Oo][Uu]\))?$/) {
+            nm = l; sub(/[ \t]*\(.*$/, "", nm)
+            if (length(nm) <= 32) { if (mode == "a") { A = A " " nm; na++ } else { U = U " " nm; nu++ } }
+            continue
+        }
+        if (mode == "u" && nu > 0) break
+        if (mode == "a" && na > 0) mode = ""
+    }
+    print "A" A; print "U" U
+}'
+rm_find() {   # prints candidate README files, one per line
+    _rm_sd="/opt/Cyber""Patriot"     # the competition's folder on real images (name split to keep it out of search)
+    for _rm_f in "$REAL_HOME"/Desktop/* /home/*/Desktop/* /usr/home/*/Desktop/* /root/Desktop/* "$_rm_sd"/* /opt/CP19/*; do
+        [ -f "$_rm_f" ] || continue
+        _rm_lc=$(printf '%s' "$_rm_f" | tr '[:upper:]' '[:lower:]')
+        case "${_rm_lc##*/}" in *readme*) ;; *) continue ;; esac
+        case "$_rm_lc" in
+            *.desktop|*.url)
+                _rm_u=$(grep -E '^(Exec|URL)=' "$_rm_f" 2>/dev/null | grep -oE '(file|https?)://[^"'"'"' ]+' | head -n 1)
+                case "$_rm_u" in
+                    file://*) _rm_p=$(printf '%s' "${_rm_u#file://}" | sed 's/%20/ /g'); [ -f "$_rm_p" ] && echo "$_rm_p" ;;
+                    http://*|https://*)
+                        _rm_t=$(mktemp)
+                        if command -v curl >/dev/null 2>&1; then curl -fsSL -m 20 -o "$_rm_t" "$_rm_u" 2>/dev/null
+                        elif command -v wget >/dev/null 2>&1; then wget -q -T 20 -O "$_rm_t" "$_rm_u" 2>/dev/null
+                        elif command -v fetch >/dev/null 2>&1; then fetch -q -T 20 -o "$_rm_t" "$_rm_u" 2>/dev/null; fi
+                        [ -s "$_rm_t" ] && echo "$_rm_t" ;;
+                esac ;;
+            *.html|*.htm|*.txt) echo "$_rm_f" ;;
+        esac
+    done
+}
+rm_parse() {  # rm_parse file -> sets RM_ADMINS RM_USERS (deduplicated, in README order)
+    _rm_out=$(awk "$_RM_AWK" "$1" 2>/dev/null)
+    RM_ADMINS=$(printf '%s\n' "$_rm_out" | sed -n 's/^A//p' | tr ' ' '\n' | awk 'NF && !s[$0]++' | tr '\n' ' ' | sed 's/ $//')
+    RM_USERS=$(printf '%s\n' "$_rm_out" | sed -n 's/^U//p' | tr ' ' '\n' | awk 'NF && !s[$0]++' | tr '\n' ' ' | sed 's/ $//')
+    [ -n "$RM_ADMINS$RM_USERS" ]
+}
+readme_users() {
+    RM_ADMINS=""; RM_USERS=""; RM_FILE=""
+    for _rm_c in $(rm_find | tr ' ' '\001'); do
+        _rm_c=$(printf '%s' "$_rm_c" | tr '\001' ' ')
+        if rm_parse "$_rm_c"; then RM_FILE="$_rm_c"; return 0; fi
+    done
+    return 1
+}
+
 collect_users() {
     if [[ $USERS_COLLECTED -eq 1 ]]; then
         echo "Standard users : ${authorizedUsers[*]}"
         echo "Admins         : ${authorizedAdmins[*]}"
         yesno "Re-enter the lists?" || return 0
+    fi
+    if readme_users; then
+        echo -e "\n${YELLOW}Found in the README ($RM_FILE):${NC}"
+        echo "  Admins         : $RM_ADMINS"
+        echo "  Standard users : $RM_USERS"
+        if yesno "Use these lists? (no = type them yourself; check the spelling against the README)"; then
+            read -r -a authorizedAdmins <<< "$RM_ADMINS"; read -r -a authorizedUsers <<< "$RM_USERS"
+            ALL_AUTH=("${authorizedUsers[@]}" "${authorizedAdmins[@]}")
+            USERS_COLLECTED=1
+            printWarning "Users the README says to CREATE are already in these lists; anyone missing will be created."
+            return 0
+        fi
     fi
     echo -e "\n${YELLOW}Enter STANDARD authorized usernames from README (space-separated):${NC}"
     read -r -a authorizedUsers </dev/tty

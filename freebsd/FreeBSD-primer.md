@@ -74,15 +74,21 @@ use different tools. This page covers what you need for the round.
 | User Auditing | Admins / not admins | `pw groupmod wheel -m name` / `pw groupmod wheel -d name` |
 | User Auditing | Hidden root accounts | `awk -F: '$3==0' /etc/passwd`: only `root` and `toor` are normal. `toor` is FreeBSD's spare root account and should have no usable password (`pw usermod toor -h -`) |
 | Account Policies | Password length/strength | `pam_passwdqc` in `/etc/pam.d/passwd` |
+| User Auditing | System accounts that can log in | `awk -F: '$3<1000 && $7!~/nologin/' /etc/passwd`, then `pw usermod name -s /usr/sbin/nologin` |
 | Account Policies | Password expiry | `passwordtime=90d` in `/etc/login.conf`, then `cap_mkdb /etc/login.conf` |
+| Account Policies | Blank passwords can log in | remove `nullok` from `/etc/pam.d/system` (FreeBSD ships it there) |
 | Defensive Countermeasures | Firewall | `sysrc pf_enable=YES` and `service pf start` (or ipfw, if the README says so) |
 | Service Auditing | Turn off a service | `sysrc name_enable=NO; service name stop` |
 | Service Auditing | Mail | `sysrc sendmail_enable=NONE` (sendmail runs by default!) |
-| Application Security | SSH | `PermitRootLogin no`, `PermitEmptyPasswords no` in sshd_config |
+| Application Security | SSH | `PermitRootLogin no`, `PermitEmptyPasswords no`, strong `Ciphers`/`MACs` in sshd_config; check with `sshd -t` |
+| Application Security | Firefox | policy file `/usr/local/lib/firefox/distribution/policies.json` |
+| Uncategorized OS Settings | Guest / automatic login | `/usr/local/etc/lightdm/lightdm.conf`: `allow-guest=false`, no `autologin-user=` |
+| Service Auditing | Time sync | `sysrc ntpd_enable=YES ntpd_sync_on_start=YES; service ntpd start` |
+| OS Updates | Package signatures | `/etc/pkg/FreeBSD.conf` must say `signature_type: "fingerprints"`; a repo with `"none"` is a red flag |
 | OS Updates | Patch the OS | `freebsd-update fetch install` |
 | Application Updates | Update packages | `pkg update && pkg upgrade` |
 | Unwanted Software | Remove tools/games | `pkg delete name`. `pkg query '%n %o'` shows each package's category: anything in `games/` or `net-p2p/` is a game or file-sharing tool |
-| Prohibited Files | Find media | `find /usr/home -iname '*.mp3'` |
+| Prohibited Files | Find media | `find / -iname '*.mp3' -not -path '/usr/share/*'` (not just `/usr/home`: images hide files in `/opt`, `/srv`...) |
 | Malware | Backdoors | `sockstat -46l`, crontabs, `/usr/local/etc/rc.d/`, `/etc/rc.local`, `/etc/inetd.conf`. `nc` is part of the base system, so it can't be uninstalled: kill the listener and remove what starts it |
 | Uncategorized OS Settings | ASLR | **Off by default on FreeBSD 13/14**: `sysctl kern.elf64.aslr.enable=1` (and add it to `/etc/sysctl.conf`) |
 | Uncategorized OS Settings | Hide other users' processes | `sysctl security.bsd.see_other_uids=0` |
@@ -95,7 +101,8 @@ sh cp19_freebsd_harden.sh              # run with sh, not bash
 ```
 
 The menu works like the Linux scripts. Answer the forensics questions first, then use `A` to run everything, or run
-items one at a time. Option `17` is a read-only forensics helper, and `18` shows the results by scoring category.
+items one at a time. When it asks for users, it first shows the lists it read from the README: check the spelling
+against the README, then say yes (or no to type them). Option `17` is a read-only forensics helper, and `18` shows the results by scoring category.
 
 **Getting the script onto the VM.** The GitHub repo is private, so a plain download link won't work. Options:
 * if the VM has `git`: `pkg install -y git` then `git clone` the repo (you will need a GitHub token as the password)

@@ -22,6 +22,9 @@ Round 2 vulnerability lists is covered (except the forensics answers).
 3. Take a VM snapshot if you can.
 
 Nothing is hardcoded to one practice image: each script asks for the README's users, admins and required services.
+Every script (Linux, FreeBSD and Windows) first **tries to read the authorized administrators and users from the
+README itself**. It finds the README on the Desktop, including a link to a local or web page, and shows the lists
+for you to confirm, so a typo can't make it offer to delete a real user. Say no to type the lists yourself.
 Every destructive step asks first, and suspicious files are **quarantined** (moved), not deleted.
 
 ## Linux (Debian 12 / Mint 21 / Ubuntu)
@@ -75,10 +78,16 @@ sh cp19_freebsd_harden.sh       # plain POSIX sh: FreeBSD has no bash by default
 
 The FreeBSD script has the same style of menu, with FreeBSD tools behind it:
 
-* users and admins via `pw` and group `wheel`
-* passwords via `pam_passwdqc` (14+ characters) and `login.conf` (90-day expiry)
-* services via `rc.conf`/`sysrc`, with sendmail fully off unless mail is required
-* SSH hardening with blacklistd against brute force
+* users and admins via `pw` and group `wheel` (lists read from the README); system accounts with login shells are
+  offered nologin, and root can get a new strong password
+* passwords via `pam_passwdqc` (14+ characters) and `login.conf` (90-day expiry); `nullok` removed from PAM so
+  blank passwords can't log in
+* services via `rc.conf`/`sysrc`, with sendmail fully off unless mail is required, and ntpd time sync on
+* SSH hardening with blacklistd against brute force, plus strong ciphers/MACs/key exchange only
+* LightDM guest and automatic login off (SLiM too; SDDM/GDM autologin flagged), and a locked Firefox security policy
+* media and password files searched across the **whole** system (the README, forensics files and the script's own
+  logs are never offered)
+* `pkg` repositories with signature checking turned off are fixed (official repo) or offered for disabling
 * the `pf` or `ipfw` firewall (asked, per the README)
 * sysctl hardening, including **ASLR, which is off by default on FreeBSD**
 * `freebsd-update` + `pkg upgrade` + `pkg audit`, with daily automatic checks
@@ -165,8 +174,9 @@ summary, so you can see where points are still missing.
   steps that depend on another step having run first. auditd, AppArmor, time sync and snap can't run inside containers,
   and Mint's `mintupdate-automation` only exists on real Mint, so check those on a real VM.
 * **FreeBSD:** ShellCheck (strict POSIX `sh`) and `dash` report no problems. Every config-file edit is unit-tested on
-  FreeBSD-format samples (`freebsd/tests/test_helpers.sh`: login.conf, pam.d/passwd, smb4.conf, my.cnf, crontabs,
-  hosts, `pkg`/`sockstat` output). All tests pass under four awk implementations, including BWK awk (the one FreeBSD
+  FreeBSD-format samples (`freebsd/tests/test_helpers.sh`: login.conf, pam.d/passwd and pam.d/system, smb4.conf,
+  my.cnf, crontabs, hosts, lightdm.conf, pkg repo files, `pkg`/`sockstat` output, the README reader, and which
+  files are protected from deletion). All tests pass under four awk implementations, including BWK awk (the one FreeBSD
   ships), and each edit is run twice to confirm re-runs don't duplicate anything. It has **not yet run on a real
   FreeBSD machine**, so try it on a FreeBSD VM first.
 * **Windows (both scripts):** every section was run in a sandbox that redirects registry writes and records system

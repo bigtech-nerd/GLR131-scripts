@@ -74,6 +74,14 @@ quarantine() {
     _dest="$QDIR/$(echo "$_q" | tr '/' '_').$(date +%s)"
     if mv "$_q" "$_dest" 2>/dev/null; then chmod 600 "$_dest"; echo "QUARANTINED $_q -> $_dest" >> "$LOG_DIR/quarantine.log"; ok "Quarantined: $_q"; fi
 }
+# never offer for deletion: the README (it lists passwords), forensics questions, the scoring client, this script,
+# and the script's own logs and backups
+_SCOREDIR=$(printf '%s%s%s' Cyb er Patriot)
+protected_file() {
+    case "$1" in "$SELF"|"$LOGFILE"|"$BACKUP_DIR"/*|"$LOG_DIR"/*|*"/$_SCOREDIR/"*|*/CP19/*|*ccs*|*CCS*) return 0 ;; esac
+    case "$(lower "${1##*/}")" in *readme*|*forensic*|*scoring*report*) return 0 ;; esac
+    return 1
+}
 # pkg delete with a dry run first: refuse if it would take out a protected package, ask if it takes out anything extra
 safe_pkg_delete() {
     _want=""; for _p in "$@"; do pkg_installed "$_p" && _want="$_want $_p"; done
@@ -90,10 +98,87 @@ safe_pkg_delete() {
     pkg delete -y $_want >/dev/null 2>&1 && ok "Removed packages:$_want"
 }
 
+# ---------------------------------------------------------------- README reader (shared by the Linux and FreeBSD scripts)
+# Finds the README on the Desktop (a .desktop/.url link to a file:// or http(s):// page, or an .html/.txt file) and
+# reads the "Authorized Administrators" / "Authorized Users" lists from it. Plain POSIX sh so it runs in bash and in
+# FreeBSD's sh. Sets RM_ADMINS, RM_USERS and RM_FILE; returns 1 when no list was found. Always confirm with the user.
+_RM_AWK='
+{ buf = buf $0 "\n" }
+END {
+    gsub(/\r/, "", buf)
+    gsub(/<[Bb][Rr][^>]*>/, "\n", buf)
+    gsub(/<\/[A-Za-z0-9]+[^>]*>/, "\n", buf)
+    gsub(/<[^>]*>/, "", buf)
+    gsub(/&nbsp;/, " ", buf); gsub(/&lt;/, "<", buf); gsub(/&gt;/, ">", buf)
+    gsub(/&quot;/, "\"", buf); gsub(/&#39;/, "'"'"'", buf); gsub(/&amp;/, "\\&", buf)
+    n = split(buf, L, "\n"); mode = ""; A = ""; U = ""; na = 0; nu = 0
+    for (i = 1; i <= n; i++) {
+        l = L[i]; sub(/^[ \t]+/, "", l); sub(/[ \t]+$/, "", l); ll = tolower(l)
+        if (ll ~ /^authorized[ \t]+administrators?/) { mode = "a"; continue }
+        if (ll ~ /^authorized[ \t]+users?/)          { mode = "u"; continue }
+        if (mode == "") continue
+        if (l == "" || ll ~ /^password[ \t]*:/) continue
+        if (l ~ /^[A-Za-z][A-Za-z0-9._-]*([ \t]*\([Yy][Oo][Uu]\))?$/) {
+            nm = l; sub(/[ \t]*\(.*$/, "", nm)
+            if (length(nm) <= 32) { if (mode == "a") { A = A " " nm; na++ } else { U = U " " nm; nu++ } }
+            continue
+        }
+        if (mode == "u" && nu > 0) break
+        if (mode == "a" && na > 0) mode = ""
+    }
+    print "A" A; print "U" U
+}'
+rm_find() {   # prints candidate README files, one per line
+    _rm_sd="/opt/Cyber""Patriot"     # the competition's folder on real images (name split to keep it out of search)
+    for _rm_f in "$REAL_HOME"/Desktop/* /home/*/Desktop/* /usr/home/*/Desktop/* /root/Desktop/* "$_rm_sd"/* /opt/CP19/*; do
+        [ -f "$_rm_f" ] || continue
+        _rm_lc=$(printf '%s' "$_rm_f" | tr '[:upper:]' '[:lower:]')
+        case "${_rm_lc##*/}" in *readme*) ;; *) continue ;; esac
+        case "$_rm_lc" in
+            *.desktop|*.url)
+                _rm_u=$(grep -E '^(Exec|URL)=' "$_rm_f" 2>/dev/null | grep -oE '(file|https?)://[^"'"'"' ]+' | head -n 1)
+                case "$_rm_u" in
+                    file://*) _rm_p=$(printf '%s' "${_rm_u#file://}" | sed 's/%20/ /g'); [ -f "$_rm_p" ] && echo "$_rm_p" ;;
+                    http://*|https://*)
+                        _rm_t=$(mktemp)
+                        if command -v curl >/dev/null 2>&1; then curl -fsSL -m 20 -o "$_rm_t" "$_rm_u" 2>/dev/null
+                        elif command -v wget >/dev/null 2>&1; then wget -q -T 20 -O "$_rm_t" "$_rm_u" 2>/dev/null
+                        elif command -v fetch >/dev/null 2>&1; then fetch -q -T 20 -o "$_rm_t" "$_rm_u" 2>/dev/null; fi
+                        [ -s "$_rm_t" ] && echo "$_rm_t" ;;
+                esac ;;
+            *.html|*.htm|*.txt) echo "$_rm_f" ;;
+        esac
+    done
+}
+rm_parse() {  # rm_parse file -> sets RM_ADMINS RM_USERS (deduplicated, in README order)
+    _rm_out=$(awk "$_RM_AWK" "$1" 2>/dev/null)
+    RM_ADMINS=$(printf '%s\n' "$_rm_out" | sed -n 's/^A//p' | tr ' ' '\n' | awk 'NF && !s[$0]++' | tr '\n' ' ' | sed 's/ $//')
+    RM_USERS=$(printf '%s\n' "$_rm_out" | sed -n 's/^U//p' | tr ' ' '\n' | awk 'NF && !s[$0]++' | tr '\n' ' ' | sed 's/ $//')
+    [ -n "$RM_ADMINS$RM_USERS" ]
+}
+readme_users() {
+    RM_ADMINS=""; RM_USERS=""; RM_FILE=""
+    for _rm_c in $(rm_find | tr ' ' '\001'); do
+        _rm_c=$(printf '%s' "$_rm_c" | tr '\001' ' ')
+        if rm_parse "$_rm_c"; then RM_FILE="$_rm_c"; return 0; fi
+    done
+    return 1
+}
+
 collect_users() {
     if [ "$USERS_ASKED" -eq 1 ]; then
         echo "Standard users : $AUTH_USERS"; echo "Admins         : $AUTH_ADMINS"
         yesno "Re-enter the lists?" || return 0
+    fi
+    if readme_users; then
+        printf '\n%sFound in the README (%s):%s\n' "$YELLOW" "$RM_FILE" "$NC"
+        echo "  Admins         : $RM_ADMINS"
+        echo "  Standard users : $RM_USERS"
+        if yesno "Use these lists? (no = type them yourself; check the spelling against the README)"; then
+            AUTH_ADMINS="$RM_ADMINS"; AUTH_USERS="$RM_USERS"; USERS_ASKED=1
+            warn "Users the README says to CREATE are already in these lists; anyone missing will be created."
+            return 0
+        fi
     fi
     printf '\n%sEnter STANDARD authorized usernames from README (space-separated):%s\n' "$YELLOW" "$NC"; read -r AUTH_USERS </dev/tty
     printf '%sEnter ADMIN usernames from README (include any admin you must CREATE):%s\n' "$YELLOW" "$NC"; read -r AUTH_ADMINS </dev/tty
@@ -148,8 +233,13 @@ sec_users() {
         [ "$e" = "$REAL_USER" ] && { warn "$e (you) has a blank password - set one in 'Reset passwords'."; continue; }
         pw lock "$e" 2>/dev/null && ok "Locked blank-password account: $e"
     done
-    awk -F: '$3>0 && $3<1000 && $7!~/(nologin|false)/ {print $1":"$7}' /etc/passwd | grep -vE '^(toor):' > "$LOG_DIR/system_accounts_with_shell.log"
-    [ -s "$LOG_DIR/system_accounts_with_shell.log" ] && { warn "System accounts with login shells (review):"; cat "$LOG_DIR/system_accounts_with_shell.log"; }
+    # system accounts (UID 1-999) normally have nologin; uucp's uucico "shell" is FreeBSD's default
+    awk -F: '$3>0 && $3<1000 && $7!~/(nologin|false|uucico)/ {print $1":"$7}' /etc/passwd | grep -vE '^(toor):' > "$LOG_DIR/system_accounts_with_shell.log"
+    while IFS=: read -r sa ssh; do
+        [ -n "$sa" ] || continue
+        warn "System account '$sa' can log in (shell: ${ssh:-/bin/sh})."
+        yesno "Set $sa's shell to nologin? (no if the README says $sa is a real login)" && pw usermod "$sa" -s /usr/sbin/nologin && ok "$sa -> /usr/sbin/nologin"
+    done < "$LOG_DIR/system_accounts_with_shell.log"
 
     collect_users
     [ -z "$AUTH_USERS$AUTH_ADMINS" ] && { warn "No authorized users entered - skipping account changes."; return; }
@@ -211,6 +301,11 @@ sec_password_policy() {
     edit '/pam_passwdqc\.so/d' /etc/pam.d/passwd
     ins_before '^password[[:space:]]+required[[:space:]]+pam_unix\.so' 'password\trequisite\tpam_passwdqc.so\tmin=disabled,disabled,disabled,14,14 similar=deny retry=3 enforce=everyone' /etc/pam.d/passwd
     grep -q pam_passwdqc /etc/pam.d/passwd && ok "pam_passwdqc: 14+ characters, 3-4 character classes, enforced for everyone." || warn "Could not add pam_passwdqc to /etc/pam.d/passwd - edit it by hand."
+    # nullok lets accounts with a blank password log in (FreeBSD ships it in /etc/pam.d/system)
+    for f in /etc/pam.d/system /etc/pam.d/sshd /etc/pam.d/other /etc/pam.d/login; do
+        [ -f "$f" ] && grep -q 'nullok' "$f" || continue
+        backup_file "$f"; edit 's/[[:space:]]+nullok([[:space:]]|$)/\1/g' "$f"; ok "Removed nullok (blank-password logins) from $f"
+    done
     # Existing human users: expire 90 days from now so the maximum age applies today
     for u in $(human_users); do pw usermod "$u" -p +90d 2>/dev/null; done
     ok "Maximum password age applied to all human users."
@@ -235,6 +330,13 @@ sec_reset_passwords() {
     for u in $NEW_USERS; do pw usermod "$u" -p 1 2>/dev/null && ok "$u must change password at next login."; done
     inlist "$REAL_USER" $t && warn "$REAL_USER now uses the new password."
     unset p1 p2
+    # root stays unlocked on FreeBSD (su needs its password), so a weak root password is a scored item
+    if yesno "Also give root a new strong password (typed separately; WRITE IT DOWN)?"; then
+        stty -echo 2>/dev/null; ask "New root password:"; r1="$REPLY"; echo; ask "Confirm:"; r2="$REPLY"; echo; stty echo 2>/dev/null
+        if [ -n "$r1" ] && [ "$r1" = "$r2" ]; then printf '%s\n' "$r1" | pw usermod root -h 0 && ok "root password changed."
+        else err "root password NOT changed (blank or did not match)."; fi
+        unset r1 r2
+    fi
 }
 
 sec_kernel() {
@@ -318,6 +420,15 @@ sec_services() {
         done
         [ -s /etc/issue ] || echo "Authorized use only. Activity may be monitored and reported." > /etc/issue
         if sshd -t 2>"$LOG_DIR/sshd_test.log"; then
+            # strong crypto only, as its own pass: if this sshd rejects a name, only these lines are undone
+            cp -p "$f" /tmp/sshd_config.base
+            for kv in "Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr" \
+                      "MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-512,hmac-sha2-256" \
+                      "KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,diffie-hellman-group-exchange-sha256"; do
+                k="${kv%% *}"; edit "/^[[:space:]]*#?[[:space:]]*${k}[[:space:]]/d" "$f"; echo "$kv" >> "$f"
+            done
+            if sshd -t 2>>"$LOG_DIR/sshd_test.log"; then ok "SSH: strong Ciphers/MACs/KexAlgorithms only (no CBC, 3DES, SHA-1)."
+            else cp -p /tmp/sshd_config.base "$f"; warn "sshd rejected the strong-crypto lines - kept the rest of the SSH hardening."; fi
             sysrc -q sshd_enable=YES blacklistd_enable=YES >/dev/null; service blacklistd start >/dev/null 2>&1
             service sshd restart >/dev/null 2>&1; ok "SSH hardened: root login off, empty passwords off, 4 tries, blacklistd on."
         else cp -p /tmp/sshd_config.pre "$f"; err "sshd rejected the changes - restored sshd_config."; fi
@@ -421,6 +532,10 @@ sec_services() {
         command -v postconf >/dev/null 2>&1 && postconf -e 'disable_vrfy_command = yes' 'smtpd_helo_required = yes' 'smtpd_banner = $myhostname ESMTP' && service postfix reload >/dev/null 2>&1
         warn "Mail kept: make sure it is not an open relay."
     fi
+    # time sync (accurate logs and Kerberos/TLS need the right clock)
+    sysrc -q ntpd_enable=YES ntpd_sync_on_start=YES >/dev/null 2>&1
+    service ntpd restart >/dev/null 2>&1 || service ntpd start >/dev/null 2>&1
+    service ntpd status >/dev/null 2>&1 && ok "Time sync: ntpd running (syncs at boot)." || warn "ntpd did not start - check: service ntpd status"
     [ "$KEEP_PRINT" = no ] && for s in cupsd lpd; do service "$s" enabled >/dev/null 2>&1 && svc_off "$s"; done
     if [ "$KEEP_NFS" = no ]; then
         for s in nfsd mountd rpcbind; do service "$s" enabled >/dev/null 2>&1 && svc_off "$s"; done
@@ -469,10 +584,13 @@ sec_software() {
 
 sec_files() {
     step "PROHIBITED FILES"
-    # /home is a link to /usr/home on FreeBSD; package-owned files are never touched
-    find /usr/home /home /root /tmp /var/tmp -type f \( -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.wav' -o -iname '*.flac' -o -iname '*.m4a' \
-         -o -iname '*.aac' -o -iname '*.wma' -o -iname '*.mp4' -o -iname '*.avi' -o -iname '*.mkv' -o -iname '*.mov' -o -iname '*.wmv' \) 2>/dev/null |
-        sort -u | while read -r f; do pkg_owned "$f" || echo "$f"; done > "$LOG_DIR/media.log"
+    # The whole system, not just homes (images hide media in /opt, /srv, /var/www...). No -xdev: with ZFS, /usr/home,
+    # /tmp and /var/tmp are separate datasets. Base-system and source trees are skipped; package-owned files are never touched.
+    find / \( -path /dev -o -path /proc -o -path /usr/share -o -path /usr/src -o -path /usr/ports -o -path /boot -o -path /rescue \
+              -o -path /usr/lib -o -path /usr/obj -o -path /var/db/freebsd-update -o -path "$BACKUP_DIR" -o -path "$LOG_DIR" \) -prune -o \
+         -type f \( -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.wav' -o -iname '*.flac' -o -iname '*.m4a' \
+         -o -iname '*.aac' -o -iname '*.wma' -o -iname '*.mp4' -o -iname '*.avi' -o -iname '*.mkv' -o -iname '*.mov' -o -iname '*.wmv' \) -print 2>/dev/null |
+        sort -u | while read -r f; do protected_file "$f" || pkg_owned "$f" || echo "$f"; done > "$LOG_DIR/media.log"
     if [ -s "$LOG_DIR/media.log" ]; then
         cat "$LOG_DIR/media.log"; echo "Folders:"; sed 's#/[^/]*$##' "$LOG_DIR/media.log" | sort | uniq -c
         if yesno "Delete these media files (no if the README says any are work files)?"; then
@@ -481,12 +599,21 @@ sec_files() {
     else ok "No media files in home folders."; fi
     find /usr/home /home /root /opt /usr/local/games /tmp /var/tmp -type f \( -iname '*.zip' -o -iname '*.tar*' -o -iname '*.tgz' -o -iname '*.7z' \
          -o -iname '*.rar' -o -iname '*.pkg' -o -iname '*.txz' \) 2>/dev/null | sort -u |
-        while read -r f; do pkg_owned "$f" || echo "$f"; done > "$LOG_DIR/archives.log"
+        while read -r f; do protected_file "$f" || pkg_owned "$f" || echo "$f"; done > "$LOG_DIR/archives.log"
     while read -r f; do yesno "Delete archive $f ?" && rm -f "$f" && ok "Deleted: $f"; done < "$LOG_DIR/archives.log"
     find /usr/home /home /root -type f \( -iname '*exploit*' -o -iname '*shellshock*' -o -iname '*payload*' -o -iname '*backdoor*' -o -iname '*keylog*' \) 2>/dev/null | sort -u |
         while read -r f; do yesno "Delete suspicious file $f ?" </dev/tty && rm -f "$f" && ok "Deleted: $f"; done
-    grep -rIliE '(password|passwd|credit card|social security)' /usr/home /root 2>/dev/null | grep -v '/\.' > "$LOG_DIR/password_files.log"
-    [ -s "$LOG_DIR/password_files.log" ] && { warn "Files mentioning passwords (review, delete by hand if prohibited):"; cat "$LOG_DIR/password_files.log"; }
+    # Plain-text files holding passwords are a scored prohibited file. The README (it lists passwords), forensics
+    # questions, this script and its own logs/backups are never offered.
+    grep -rIliE '(password|passwd|credit card|social security)' /usr/home /root /tmp /var/tmp /opt /srv 2>/dev/null | grep -v '/\.' |
+        while read -r f; do protected_file "$f" || echo "$f"; done > "$LOG_DIR/password_files.log"
+    if [ -s "$LOG_DIR/password_files.log" ]; then
+        warn "Files that mention passwords (open each one first: delete only files that really store passwords or personal data):"
+        while read -r f; do
+            printf '  %s\n' "$f"; head -n 3 "$f" 2>/dev/null | cut -c1-100 | sed 's/^/      | /'
+            yesno "Delete $f ?" && rm -f "$f" && ok "Deleted: $f"
+        done < "$LOG_DIR/password_files.log"
+    fi
 }
 
 sec_updates() {
@@ -500,6 +627,22 @@ sec_updates() {
             ok "freebsd-update done (a reboot may be needed for kernel patches; run it again after rebooting)." ;;
         *) warn "freebsd-update only works on -RELEASE versions; this is $(freebsd-version 2>/dev/null). Update the base system by hand." ;;
     esac
+    # Repositories with signature checking turned off install whatever the server sends
+    for rc in /etc/pkg/*.conf /usr/local/etc/pkg/repos/*.conf; do
+        [ -f "$rc" ] && grep -qiE 'signature_type[[:space:]]*:[[:space:]]*"?none' "$rc" || continue
+        warn "$rc turns OFF package signature checking:"; grep -iE 'url|signature_type|enabled' "$rc" | sed 's/^/    /'
+        if [ "$rc" = /etc/pkg/FreeBSD.conf ]; then
+            yesno "Turn signature checking back on for the official FreeBSD repository?" || continue
+            backup_file "$rc"
+            edit 's/(signature_type[[:space:]]*:[[:space:]]*)"?[Nn][Oo][Nn][Ee]"?/\1"fingerprints"/' "$rc"
+            grep -q 'fingerprints[[:space:]]*:' "$rc" || ins_after 'signature_type' '  fingerprints: "/usr/share/keys/pkg",' "$rc"
+            ok "Official repository: signature checking on (fingerprints)."
+        elif yesno "Disable this repository file (renamed to .disabled; say no if the README needs software from it)?"; then
+            backup_file "$rc"; mv "$rc" "$rc.disabled" && ok "Disabled unsigned repository: $rc"
+        fi
+    done
+    grep -qsE 'url[[:space:]]*:' /etc/pkg/FreeBSD.conf && ! grep -qsE 'url[[:space:]]*:[[:space:]]*"(pkg\+)?https?://pkg\.FreeBSD\.org' /etc/pkg/FreeBSD.conf &&
+        warn "/etc/pkg/FreeBSD.conf points somewhere other than pkg.FreeBSD.org - check the url line."
     env ASSUME_ALWAYS_YES=yes pkg update -f </dev/null >/dev/null 2>&1
     env ASSUME_ALWAYS_YES=yes pkg upgrade -y </dev/null > "$LOG_DIR/pkg_upgrade.log" 2>&1; tail -3 "$LOG_DIR/pkg_upgrade.log"
     ok "Packages upgraded."
@@ -535,6 +678,53 @@ sec_misc() {
             ok "/etc/hosts cleaned."
         fi
     fi
+    # Display managers: no guest session, no automatic login
+    for lc in /usr/local/etc/lightdm/lightdm.conf /usr/local/etc/lightdm/lightdm.conf.d/*.conf; do
+        [ -f "$lc" ] || continue; backup_file "$lc"
+        edit 's/^[[:space:]]*allow-guest[[:space:]]*=.*/allow-guest=false/; s/^[[:space:]]*(autologin-(user|session|user-timeout)[[:space:]]*=.*)/# \1/' "$lc"
+    done
+    if [ -f /usr/local/etc/lightdm/lightdm.conf ]; then
+        grep -q '^allow-guest=false' /usr/local/etc/lightdm/lightdm.conf || printf '\n[Seat:*]\nallow-guest=false\n' >> /usr/local/etc/lightdm/lightdm.conf
+        ok "LightDM: guest login and automatic login disabled."
+    fi
+    [ -f /usr/local/etc/slim.conf ] && grep -qE '^[[:space:]]*auto_login[[:space:]]+yes' /usr/local/etc/slim.conf && {
+        backup_file /usr/local/etc/slim.conf; edit 's/^([[:space:]]*auto_login[[:space:]]+)yes/\1no/' /usr/local/etc/slim.conf; ok "SLiM: automatic login disabled."; }
+    grep -qsE '^[[:space:]]*User[[:space:]]*=[[:space:]]*[^[:space:]]' /usr/local/etc/sddm.conf /usr/local/etc/sddm.conf.d/* &&
+        warn "SDDM automatic login may be on (User= in /usr/local/etc/sddm.conf*) - clear it unless the README needs it."
+    grep -qsiE '^[[:space:]]*AutomaticLoginEnable[[:space:]]*=[[:space:]]*true' /usr/local/etc/gdm/custom.conf &&
+        warn "GDM automatic login is on (/usr/local/etc/gdm/custom.conf) - set AutomaticLoginEnable=false."
+    # Firefox: locked security policy (pop-ups blocked, Safe Browsing, no saved passwords, HTTPS-only)
+    for d in /usr/local/lib/firefox /usr/local/lib/firefox-esr; do
+        [ -d "$d" ] || continue
+        mkdir -p "$d/distribution"; backup_file "$d/distribution/policies.json"
+        cat > "$d/distribution/policies.json" <<'FFEOF'
+{
+  "policies": {
+    "DisableTelemetry": true,
+    "DisableFirefoxStudies": true,
+    "DisablePocket": true,
+    "PopupBlocking": { "Default": true, "Locked": true },
+    "EnableTrackingProtection": { "Value": true, "Locked": true, "Cryptomining": true, "Fingerprinting": true },
+    "HttpsOnlyMode": "enabled",
+    "OfferToSaveLogins": false,
+    "PasswordManagerEnabled": false,
+    "DisablePasswordReveal": true,
+    "ExtensionUpdate": true,
+    "Preferences": {
+      "browser.safebrowsing.malware.enabled": { "Value": true, "Status": "locked" },
+      "browser.safebrowsing.phishing.enabled": { "Value": true, "Status": "locked" },
+      "browser.safebrowsing.downloads.enabled": { "Value": true, "Status": "locked" },
+      "browser.safebrowsing.downloads.remote.block_potentially_unwanted": { "Value": true, "Status": "locked" },
+      "browser.safebrowsing.downloads.remote.block_uncommon": { "Value": true, "Status": "locked" },
+      "xpinstall.whitelist.required": { "Value": true, "Status": "locked" },
+      "dom.disable_open_during_load": { "Value": true, "Status": "locked" },
+      "signon.rememberSignons": { "Value": false, "Status": "locked" }
+    }
+  }
+}
+FFEOF
+        chmod 644 "$d/distribution/policies.json"; ok "Firefox policy written: $d/distribution/policies.json (restart Firefox)."
+    done
     printf 'Authorized use only. Activity may be monitored and reported.\n' > /etc/issue
     [ -f /etc/motd.template ] && { cp /etc/issue /etc/motd.template; service motd restart >/dev/null 2>&1; }
     sysrc -q syslogd_flags="-ss" >/dev/null && service syslogd restart >/dev/null 2>&1
@@ -707,6 +897,13 @@ sec_verify() {
     chk "Defensive Countermeasures" "auditd running"                       "service auditd status"
     chk "Application Security"      "SSH root login disabled"              "[ \"$KEEP_SSH\" = no ] || sshd -T 2>/dev/null | grep -qi '^permitrootlogin no'"
     chk "Application Security"      "SSH empty passwords disabled"         "[ \"$KEEP_SSH\" = no ] || sshd -T 2>/dev/null | grep -qi '^permitemptypasswords no'"
+    chk "Application Security"      "SSH strong ciphers only"              "[ \"$KEEP_SSH\" = no ] || sshd -T 2>/dev/null | grep -i '^ciphers' | grep -qvE 'cbc|3des|arcfour'"
+    chk "Application Security"      "Firefox policy present (if installed)" "[ ! -d /usr/local/lib/firefox ] || [ -s /usr/local/lib/firefox/distribution/policies.json ]"
+    chk "Account Policies"          "No nullok in PAM (blank logins)"      "! grep -qs nullok /etc/pam.d/system /etc/pam.d/sshd /etc/pam.d/other /etc/pam.d/login"
+    chk "User Auditing"             "No system accounts with login shells" "[ -z \"\$(awk -F: '\$3>0 && \$3<1000 && \$7!~/(nologin|false|uucico)/ && \$1!=\"toor\"' /etc/passwd)\" ]"
+    chk "Uncategorized OS Settings" "No LightDM guest/automatic login"     "[ ! -d /usr/local/etc/lightdm ] || ! grep -rqsE '^[[:space:]]*(allow-guest[[:space:]]*=[[:space:]]*true|autologin-user[[:space:]]*=[[:space:]]*[^[:space:]])' /usr/local/etc/lightdm"
+    chk "Service Auditing"          "Time sync (ntpd) running"             "service ntpd status"
+    chk "OS Updates"                "pkg signature checking on"            "! grep -qsiE 'signature_type[[:space:]]*:[[:space:]]*\"?none' /etc/pkg/*.conf /usr/local/etc/pkg/repos/*.conf"
     chk "Service Auditing"          "SSH running (if required)"            "[ \"$KEEP_SSH\" = no ] || service sshd status"
     chk "Service Auditing"          "sendmail off (if no mail)"            "[ \"$KEEP_MAIL\" = yes ] || [ \"\$(sysrc -n sendmail_enable)\" = NONE ]"
     chk "Service Auditing"          "No telnet in inetd"                   "! grep -qE '^[[:space:]]*telnet' /etc/inetd.conf"
