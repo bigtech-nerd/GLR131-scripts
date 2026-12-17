@@ -45,6 +45,12 @@ Also new:
 * Audit policy: every subcategory **and** the 9 old secpol categories set to Success and Failure, then verified.
 * Local Group Policy entries that would undo the script's settings are found and removed after asking (backup kept).
 * Apache on Windows: `ServerSignature Off`, `ServerTokens Prod`.
+* **One error no longer ends the script.** Each section of `A` and each menu item runs on its own: if one hits an
+  error, it is shown and saved to `C:\CP_Logs\section_errors.log`, and the script carries on. Send that file to fix it.
+* **Password-file check is quiet now.** It lists any file mentioning passwords only in people's own folders (Desktop,
+  Documents, Downloads, Public). Elsewhere a file must really look like a credential (`password: ...`,
+  `user=.. pass=..`, card or SSN), Microsoft/setup/IIS-log folders are skipped, and files owned by TrustedInstaller or
+  SYSTEM are skipped. It shows the count first and asks before going through them.
 
 ## Linux (Debian / Mint / Ubuntu)
 

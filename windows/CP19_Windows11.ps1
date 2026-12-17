@@ -1712,10 +1712,30 @@ function Invoke-Files {
     # every data folder on C: (not Windows / Program Files), so a password list in a share or C:\Backup is found too
     $dataRoots = @('C:\Users') + @(Get-ChildItem 'C:\' -Directory -Force -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -notmatch '^(Users|Windows|Program Files|Program Files \(x86\)|\$Recycle\.Bin|System Volume Information|Recovery|PerfLogs|Config\.Msi|\$WinREAgent|ProgramData)$' } | ForEach-Object { $_.FullName })
-    $txt = Get-ChildItem -LiteralPath $dataRoots -Recurse -File -Force -Include *.txt, *.csv, *.log, *.ini, *.xml, *.conf, *.cfg, *.bak, *.rtf -ErrorAction SilentlyContinue |
-           Where-Object { $_.FullName -notmatch '(?i)\\AppData\\' -and $_.Length -lt 5MB }
-    $hits = $txt | Where-Object { Select-String -LiteralPath $_.FullName -Pattern 'password|passwd|pwd\s*[:=]|credit card|ssn|social security' -Quiet -ErrorAction SilentlyContinue }
-    foreach ($h in @($hits | Where-Object { -not (Test-Protected $_.FullName) })) {
+    # Competition feedback: scanning every .log/.xml/.ini for the word "password" listed hundreds of Microsoft files.
+    # Now: in people's own folders (Desktop, Documents, Downloads, Public...) any file mentioning passwords is listed;
+    # everywhere else a file must really look like a credential (password: x, user=.. pass=.., card/SSN), Microsoft and
+    # setup folders are skipped, and files owned by TrustedInstaller or SYSTEM (shipped by Windows) are skipped.
+    $skipDirs = '(?i)\\(AppData|Windows\.old|\$Windows\.~BT|\$Windows\.~WS|\$GetCurrent|\$SysReset|ESD|Microsoft|WindowsApps|Packages|node_modules|\.git|Intel|AMD|NVIDIA|OneDriveTemp|MSOCache|Drivers|SYSVOL|NTDS|inetpub\\(logs|history|temp|custerr)|Windows Kits|Reference Assemblies)\\'
+    $personal = '(?i)^C:\\Users\\[^\\]+\\(Desktop|Documents|Downloads|Pictures|Music|Videos|Favorites|OneDrive[^\\]*)\\|^C:\\Users\\Public\\'
+    $weak     = 'password|passwd|pwd\s*[:=]|credit card|social security|\bssn\b'
+    $strong   = '(?im)\b(pass(word)?|passwd|pwd|pw)\b\s*[:=]\s*\S|\b(user(name)?|login|account)\b\s*[:=].*\b(pass(word)?|passwd|pwd)\b|credit ?card\s*(no|number|#)?\s*[:=]|\b(ssn|social security( number)?)\b\s*[:=]|\b\d{3}-\d{2}-\d{4}\b'
+    $txt = Get-ChildItem -LiteralPath $dataRoots -Recurse -File -Force -Include *.txt, *.csv, *.rtf, *.md, *.log, *.ini, *.xml, *.conf, *.cfg, *.bak -ErrorAction SilentlyContinue |
+           Where-Object { $_.FullName -notmatch $skipDirs -and $_.Length -lt 2MB }
+    $hits = @(foreach ($t in $txt) {
+        if ($t.FullName -match $personal) { $pat = $weak } else { $pat = $strong }
+        if (-not (Select-String -LiteralPath $t.FullName -Pattern $pat -Quiet -ErrorAction SilentlyContinue)) { continue }
+        if ($t.FullName -notmatch $personal) {
+            $own = ''; try { $own = (Get-Acl -LiteralPath $t.FullName -ErrorAction Stop).Owner } catch {}
+            if ($own -match '(?i)TrustedInstaller|\\SYSTEM$') { continue }
+        }
+        $t
+    })
+    $hits = @($hits | Where-Object { -not (Test-Protected $_.FullName) })
+    if ($hits.Count -eq 0) { Ok 'No plain-text password files found.' }
+    else { $hits | ForEach-Object { "    $($_.FullName)" } }
+    if ($hits.Count -and -not (Ask "$($hits.Count) file(s) above may hold passwords. Go through them one by one (shows the first lines, asks before each delete)?")) { $hits = @() }
+    foreach ($h in $hits) {
         Write-Host "  $($h.FullName)"
         Get-Content -LiteralPath $h.FullName -TotalCount 5 -ErrorAction SilentlyContinue | ForEach-Object { "      $_" }
         $q = '  Delete this file?'
@@ -2139,11 +2159,36 @@ function Invoke-Verify {
     Write-Host "`nManual: install ALL Windows updates + reboot, update Notepad++/7-Zip/LibreOffice/browsers in place, re-read the README for required services and software." -ForegroundColor Yellow
 }
 
+# Run one section; an error inside it is shown and logged, and the script carries on (competition feedback: one
+# unhandled error used to end the whole script, so nothing after it ran).
+function Invoke-Section([string]$Name) {
+    try { & $Name }
+    catch {
+        Err "$Name stopped on an error: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber)). Carrying on with the rest."
+        Add-Content (Join-Path $LogDir 'section_errors.log') "$(Get-Date) $Name line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)"
+    }
+}
 function Invoke-All {
-    Invoke-Lockdown
-    Invoke-Users; Invoke-Groups; Invoke-Passwords; Invoke-AccountPolicy; Invoke-LocalPolicy
-    Invoke-Defense; Invoke-RDP; Invoke-CIS; Invoke-PermissionAudit; Invoke-Shares; Invoke-Services; Invoke-Backdoors; Invoke-MalwareExtras; Invoke-Browsers; Invoke-Software
-    Invoke-Files; Invoke-Updates; Sync-LocalPolicy; Invoke-Verify
+    Invoke-Section Invoke-Lockdown
+    Invoke-Section Invoke-Users
+    Invoke-Section Invoke-Groups
+    Invoke-Section Invoke-Passwords
+    Invoke-Section Invoke-AccountPolicy
+    Invoke-Section Invoke-LocalPolicy
+    Invoke-Section Invoke-Defense
+    Invoke-Section Invoke-RDP
+    Invoke-Section Invoke-CIS
+    Invoke-Section Invoke-PermissionAudit
+    Invoke-Section Invoke-Shares
+    Invoke-Section Invoke-Services
+    Invoke-Section Invoke-Backdoors
+    Invoke-Section Invoke-MalwareExtras
+    Invoke-Section Invoke-Browsers
+    Invoke-Section Invoke-Software
+    Invoke-Section Invoke-Files
+    Invoke-Section Invoke-Updates
+    Invoke-Section Sync-LocalPolicy
+    Invoke-Section Invoke-Verify
 }
 
 # ------------------------------------------------------------ start
@@ -2175,17 +2220,22 @@ while ($true) {
   21) Lockdown check: what blocks changes (privileges, Deny entries, policy, audit) + unlock
    A) Run everything in recommended order    Q) Quit
 '@
-    switch ((Read-Host 'Choice').ToLower()) {
-        '1'  { Invoke-Users }        '2'  { Invoke-Groups }      '3'  { Invoke-Passwords }
-        '4'  { Invoke-AccountPolicy } '5' { Invoke-LocalPolicy }  '6'  { Invoke-Defense }
-        '7'  { Invoke-RDP }          '8'  { Invoke-Shares }      '9'  { Invoke-Services }
-        '10' { Invoke-Backdoors; Invoke-MalwareExtras }    '11' { Invoke-Software }    '12' { Invoke-Files }
-        '13' { Invoke-Updates }      '14' { Invoke-Verify }      '15' { Invoke-Forensics }
-        '16' { New-RequiredShare }   '17' { Invoke-CIS }
-        '18' { Invoke-Browsers }     '19' { Invoke-MalwareExtras }   '20' { Invoke-PermissionAudit }
-        '21' { Invoke-Lockdown; Sync-LocalPolicy }
-        'a'  { Invoke-All }
-        'q'  { Stop-Transcript | Out-Null; Write-Host "Done. Logs in $LogDir"; exit 0 }
-        default { Write-Host 'Unknown choice.' }
+    try {
+        switch ((Read-Host 'Choice').ToLower()) {
+            '1'  { Invoke-Users }        '2'  { Invoke-Groups }      '3'  { Invoke-Passwords }
+            '4'  { Invoke-AccountPolicy } '5' { Invoke-LocalPolicy }  '6'  { Invoke-Defense }
+            '7'  { Invoke-RDP }          '8'  { Invoke-Shares }      '9'  { Invoke-Services }
+            '10' { Invoke-Backdoors; Invoke-MalwareExtras }    '11' { Invoke-Software }    '12' { Invoke-Files }
+            '13' { Invoke-Updates }      '14' { Invoke-Verify }      '15' { Invoke-Forensics }
+            '16' { New-RequiredShare }   '17' { Invoke-CIS }
+            '18' { Invoke-Browsers }     '19' { Invoke-MalwareExtras }   '20' { Invoke-PermissionAudit }
+            '21' { Invoke-Lockdown; Sync-LocalPolicy }
+            'a'  { Invoke-All }
+            'q'  { Stop-Transcript | Out-Null; Write-Host "Done. Logs in $LogDir"; exit 0 }
+            default { Write-Host 'Unknown choice.' }
+        }
+    } catch {
+        Err "That menu item stopped on an error: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber)). Back to the menu."
+        Add-Content (Join-Path $LogDir 'section_errors.log') "$(Get-Date) menu line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)"
     }
 }
