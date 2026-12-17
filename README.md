@@ -1,5 +1,8 @@
 # CP19 Hardening Scripts
 
+> **Semifinals: use the scripts in [`semifinals/`](semifinals/README.md).** They are the newest versions, with the
+> 12/12 state round lessons and the lockdown pre-check. The folders below are kept for reference.
+
 Menu-driven hardening scripts for CP19 practice and competition images, built from the CP-18 and CP-19
 answer keys and extended with CIS Level 1 benchmark items. Every scored item in the CP-19 Introductory, Round 1 and
 Round 2 vulnerability lists is covered (except the forensics answers).
