@@ -69,6 +69,21 @@ Also new:
 * Chromium dangerous flags and forced extensions, realmd/sssd, disguised media files, polling agents and beacons,
   Apache directory listing, web shells and world-writable web files.
 
+**Menu `26` = app review** (also part of `A`). Lists every app someone can open, flags the ones that might not be
+needed, and shows the right way to remove each one:
+
+| Tag | Where it came from | How to remove |
+|---|---|---|
+| `[apt]` | normal package | terminal: `sudo apt purge <name>` |
+| `[snap]` | Snap (Ubuntu App Center) | App Center, or `snap remove <name>` |
+| `[flatpak]` | Flatpak (Mint Software Manager / Flathub) | Software Manager, or `flatpak uninstall <id>` |
+| `[appimage]` / `[manual]` | copied in by hand, no installer | delete its files (the script moves them to `backups/quarantine`) |
+
+An app is flagged when it was **added after the OS was installed**, is **not from any package**, is a Snap or
+Flatpak, or looks like a game, torrent, remote-access, hacking or chat tool. Apps that came with the OS are counted,
+not listed (the full list is in `logs/app_review.txt`). Type the numbers to remove; each one is asked again, and
+README-required or protected packages are refused.
+
 ## FreeBSD
 
 * Menu `20` (also at startup): **lockdown check** for "do not change" file flags (`schg`) and a raised

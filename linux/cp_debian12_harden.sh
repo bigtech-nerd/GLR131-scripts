@@ -2910,6 +2910,151 @@ sec_round_extras() {
     printStatus "Round extras done. Logs: $LOG_DIR/{packages_by_date,packages_suspect,games_section,hidden_admins,disguised_files,creator_config_edits,kernels,polling_agents,non_apt_software,web_shells}.log"
 }
 
+# ---------------------------------------------------------------- app review (menu 26)
+# Every app a user can open, where it came from, whether it shipped with the OS, and the RIGHT way to remove it:
+#   apt package    -> terminal: apt purge            (Mint Software Manager / Synaptic show these too)
+#   Snap           -> snap remove                    (Ubuntu "App Center" / "Ubuntu Software")
+#   Flatpak        -> flatpak uninstall              (Mint Software Manager, Flathub)
+#   AppImage / copied-in program -> no installer: delete its files (moved to quarantine here)
+# Nothing is removed without asking; README-required and protected packages are never removed.
+APP_FLAG_RE='game|p2p|torrent|filetransfer|remoteaccess|vnc|rdp|remmina|teamviewer|anydesk|hack|crack|sniff|nmap|wireshark|scanner|proxy|tor-browser|keylog|exploit|irc|chat|emulator|mediaserver|media server|miner|wallet|steam|discord'
+APP_BASE_SNAPS='^(core[0-9]*|snapd|bare|gtk-common-themes|gnome-[0-9-]+|gnome-42-2204|gnome-46-2404|kf5-.*|mesa-.*|firefox|thunderbird|snap-store|snapd-desktop-integration|firmware-updater|desktop-security-center|prompting-client|cups)$'
+
+app_base_list() {  # packages present when the OS was installed -> prints a file with one package name per line
+    local out="$LOG_DIR/os_install_packages.txt" d
+    if [[ -f /var/log/installer/initial-status.gz ]]; then
+        zcat /var/log/installer/initial-status.gz | awk '/^Package: /{print $2}' | sort -u > "$out"
+    elif [[ -f /var/log/installer/status ]]; then
+        awk '/^Package: /{print $2}' /var/log/installer/status | sort -u > "$out"
+    else   # no installer record: the first day in the dpkg file-list dates is the install day
+        d=$(ls -l --time-style=+%Y-%m-%d /var/lib/dpkg/info/*.list 2>/dev/null | awk '{print $6}' | sort | head -1)
+        ls -l --time-style=+%Y-%m-%d /var/lib/dpkg/info/*.list 2>/dev/null |
+            awk -v d="$d" '$6==d {n=$7; sub(/.*\//,"",n); sub(/\.list$/,"",n); sub(/:.*/,"",n); print n}' | sort -u > "$out"
+    fi
+    echo "$out"
+}
+app_quarantine() {  # move a hand-installed program out of the way (it can be put back from $BACKUP_DIR/quarantine)
+    local p="$1" q="$BACKUP_DIR/quarantine"
+    case "$p" in /opt/Cyber"Patriot"*|*/ccs*|*ccsclient*|/|/usr|/usr/bin|/usr/local|/opt|/home|/home/*/) printError "Refusing to move $p"; return 1 ;; esac
+    [[ "$p" == /* && -e "$p" ]] || { printWarning "Not a file on disk, nothing moved: $p"; return 0; }
+    mkdir -p "$q" && mv "$p" "$q/$(echo "$p" | tr '/' '_').$(date +%s)" && printStatus "Moved $p to $q"
+}
+
+sec_app_review() {
+    printSection "APP REVIEW: every app, where it came from, how to remove it"
+    local base f h name cats execp src id how why tgt p2 seen=" " n i
+    local -a A_NAME=() A_SRC=() A_ID=() A_HOW=() A_WHY=() A_FILE=()
+    base=$(app_base_list)
+    local dirs=(/usr/share/applications /usr/local/share/applications /var/lib/snapd/desktop/applications
+                /var/lib/flatpak/exports/share/applications /opt)
+    for h in /home/* /root; do dirs+=("$h/.local/share/applications" "$h/.local/share/flatpak/exports/share/applications" "$h/Desktop"); done
+
+    # 1. Apps with a launcher (what shows in the menu / on the desktop)
+    while IFS= read -r f; do
+        grep -q '^\[Desktop Entry\]' "$f" 2>/dev/null || continue
+        grep -qiE '^NoDisplay=true' "$f" && continue
+        name=$(awk -F= '/^Name=/{print $2; exit}' "$f"); cats=$(awk -F= '/^Categories=/{print $2; exit}' "$f")
+        # the real program: skip env, VAR=value, options, %U field codes and interpreters (sh, python, java...)
+        execp=$(awk '/^Exec=/{sub(/^Exec=/,""); for (i = 1; i <= NF; i++) { t = $i; gsub(/"/, "", t)
+                  if (t == "env" || t ~ /=/ || t ~ /^[-%]/ || t ~ /^(sh|bash|dash|python[0-9.]*|perl|java|wine|mono|gtk-launch|xdg-open|pkexec|sudo)$/) continue
+                  print t; exit } exit }' "$f")
+        why=""
+        case "$f" in
+            /var/lib/snapd/*) id=$(basename "$f" .desktop); id=${id%%_*}; src=snap
+                              how="snap remove $id        (or Ubuntu App Center / Ubuntu Software)" ;;
+            */flatpak/exports/*) id=$(basename "$f" .desktop); src=flatpak
+                              how="flatpak uninstall $id        (or Software Manager)" ;;
+            *)  if id=$(pkgOf "$f"); then
+                    src=apt; how="sudo apt purge $id        (terminal)"
+                    grep -qx "$id" "$base" || why+="added after the OS was installed; "
+                elif [[ "$execp" == *.[Aa]pp[Ii]mage ]]; then
+                    src=appimage; id="$execp"; how="no installer: delete $execp and the launcher $f"; why+="AppImage, not from any package; "
+                else
+                    tgt=$(command -v -- "$execp" 2>/dev/null || echo "$execp")
+                    # a launcher for a hand-copied program must not be blamed on a core package (coreutils, bash...)
+                    if [[ -n "$tgt" ]] && p2=$(pkgOf "$tgt") && ! dpkg-query -W -f='${Essential} ${Priority}' "$p2" 2>/dev/null | grep -qE '^yes|required|important'; then
+                        src=apt; id="$p2"; how="sudo apt purge $id        (terminal)"
+                        grep -qx "$id" "$base" || why+="added after the OS was installed; "
+                    else
+                        src=manual; id="${tgt:-$f}"
+                        [[ "$id" == /opt/?*/* ]] && id=$(echo "$id" | cut -d/ -f1-3)      # a program copied into /opt: the whole folder
+                        how="no installer: delete $id and the launcher $f"; why+="not from apt, snap or flatpak; "
+                    fi
+                fi ;;
+        esac
+        [[ "$seen" == *" $src:$id "* ]] && continue; seen+="$src:$id "
+        n=$(printf '%s %s %s' "$name" "$cats" "$id" | grep -oiE "$APP_FLAG_RE" | head -1)
+        [[ -n "$n" ]] && why+="looks like: $n; "
+        A_NAME+=("${name:-$id}"); A_SRC+=("$src"); A_ID+=("$id"); A_HOW+=("$how"); A_WHY+=("$why"); A_FILE+=("$f")
+    done < <(find "${dirs[@]}" -maxdepth 4 -name '*.desktop' -type f 2>/dev/null | sort -u)
+
+    # 2. Snaps and Flatpaks with no launcher, AppImages anywhere, programs copied into /opt
+    if command -v snap >/dev/null 2>&1; then
+        while read -r id; do
+            [[ -z "$id" || "$seen" == *" snap:$id "* ]] && continue; seen+="snap:$id "
+            [[ "$id" =~ $APP_BASE_SNAPS ]] && continue
+            A_NAME+=("$id"); A_SRC+=(snap); A_ID+=("$id"); A_HOW+=("snap remove $id        (or Ubuntu App Center)"); A_WHY+=("snap with no menu entry; "); A_FILE+=("")
+        done < <(snap list 2>/dev/null | awk 'NR>1 {print $1}')
+    fi
+    if command -v flatpak >/dev/null 2>&1; then
+        while read -r id; do
+            [[ -z "$id" || "$seen" == *" flatpak:$id "* ]] && continue; seen+="flatpak:$id "
+            A_NAME+=("$id"); A_SRC+=(flatpak); A_ID+=("$id"); A_HOW+=("flatpak uninstall $id        (or Software Manager)"); A_WHY+=("flatpak app; "); A_FILE+=("")
+        done < <(flatpak list --app --columns=application 2>/dev/null)
+    fi
+    while IFS= read -r f; do
+        [[ "$seen" == *" appimage:$f "* ]] && continue; seen+="appimage:$f "
+        A_NAME+=("$(basename "$f")"); A_SRC+=(appimage); A_ID+=("$f"); A_HOW+=("no installer: delete $f"); A_WHY+=("AppImage, not from any package; "); A_FILE+=("")
+    done < <(find /home /root /opt /usr/local -maxdepth 4 -type f -iname '*.appimage' 2>/dev/null)
+    for f in /opt/*; do
+        [[ -d "$f" ]] || continue
+        case "$f" in /opt/Cyber"Patriot"*|/opt/ccs*|*ccsclient*) continue ;; esac
+        dpkg -S "$f" >/dev/null 2>&1 && continue
+        [[ "$seen" == *" manual:$f"* ]] && continue; seen+="manual:$f "
+        A_NAME+=("$(basename "$f") (folder in /opt)"); A_SRC+=(manual); A_ID+=("$f"); A_HOW+=("no installer: delete the folder $f"); A_WHY+=("copied in by hand, no package owns it; "); A_FILE+=("")
+    done
+
+    # 3. Report: apps worth a look first, then a count of the plain OS apps (full list in the log)
+    local rep="$LOG_DIR/app_review.txt" shown=0 osapps=0
+    : > "$rep"
+    echo -e "${YELLOW}Apps that might not be needed (check each against the README before removing):${NC}"
+    for i in "${!A_NAME[@]}"; do
+        printf '%3d) %-34s [%s] %s\n     remove: %s\n' "$((i+1))" "${A_NAME[$i]:0:34}" "${A_SRC[$i]}" "${A_WHY[$i]:-came with the OS}" "${A_HOW[$i]}" >> "$rep"
+        if [[ -n "${A_WHY[$i]}" ]]; then
+            printf '%3d) %-34s [%s] %s\n' "$((i+1))" "${A_NAME[$i]:0:34}" "${A_SRC[$i]}" "${A_WHY[$i]%; }"
+            printf '       remove: %s\n' "${A_HOW[$i]}"
+            shown=$((shown+1))
+        else osapps=$((osapps+1)); fi
+    done
+    [[ $shown -eq 0 ]] && printStatus "Nothing stands out: every app came with the OS from a package."
+    echo "  ($osapps more apps came with the OS - not listed here. Everything, with how to remove each: $rep)"
+    echo "  Source key: [apt] = terminal (apt purge) | [snap] = App Center / snap remove | [flatpak] = Software Manager / flatpak uninstall | [appimage]/[manual] = no installer, delete the files"
+    [[ ${#A_NAME[@]} -eq 0 ]] && return 0
+
+    # 4. Remove the ones picked (each asked again; protected / README-required packages refused)
+    local pick
+    read -r -p "Numbers to REMOVE (space-separated, blank = none; numbers from the log file work too): " pick </dev/tty
+    for n in $pick; do
+        [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= ${#A_NAME[@]} )) || { printWarning "Skipping '$n' (not a number in the list)"; continue; }
+        i=$((n-1)); src=${A_SRC[$i]}; id=${A_ID[$i]}
+        if [[ $src == apt ]] && { inArray "$id" "${KEEP_PKGS[@]}" || inArray "$id" "${REQ_PKGS[@]}"; }; then
+            printError "${A_NAME[$i]} ($id) is protected or README-required - not removing."; continue
+        fi
+        yesno "Remove ${A_NAME[$i]} [$src] ($id)?" || continue
+        case "$src" in
+            apt)      safe_purge "$id" && printStatus "Removed $id" ;;
+            snap)     snap remove --purge "$id" >/dev/null 2>&1 && printStatus "Removed snap $id" || printError "snap remove $id failed" ;;
+            flatpak)  if flatpak uninstall -y --noninteractive "$id" >/dev/null 2>&1; then printStatus "Removed flatpak $id"
+                      else
+                          for h in $(humanUsers); do sudo -u "$h" flatpak uninstall --user -y --noninteractive "$id" >/dev/null 2>&1 && printStatus "Removed $h's flatpak $id"; done
+                      fi ;;
+            appimage|manual)
+                      app_quarantine "$id"
+                      [[ -n "${A_FILE[$i]}" && "${A_FILE[$i]}" != "$id" ]] && app_quarantine "${A_FILE[$i]}" ;;
+        esac
+    done
+}
+
 run_all() {
     sec_backups
     sec_inventory            # snapshots of packages/services/processes BEFORE anything is changed
@@ -2934,6 +3079,7 @@ run_all() {
     sec_updates
     sec_ensure_ssh
     sec_round_extras         # 12/12 round lessons (XDMCP, extra services, kernels, creator packages, Postfix TLS...)
+    sec_app_review           # every app: where it came from, OS or added later, how to remove it (asks)
     sec_verify
 }
 
@@ -2985,6 +3131,7 @@ while true; do
   21) Inventory logs (read-only)       22) CIS benchmark extras
   23) Browsers + LibreOffice security  24) Default web browser (README)
   25) 12/12 round lessons (extra checks: XDMCP, kernels, creator packages, hidden admins, Postfix TLS)
+  26) App review: every app, where it came from, how to remove it (apt / snap / flatpak / by hand)
   A) Run everything in recommended order
   Q) Quit
 MENU
@@ -2998,7 +3145,7 @@ MENU
         16) sec_backdoor_report ;;   17) sec_backdoor_fix ;;      18) sec_ensure_ssh ;;
         19) sec_verify ;;            20) sec_forensics ;;         21) sec_inventory ;;
         22) sec_cis ;;               23) sec_browsers ;;          24) sec_default_browser ;;
-        25) sec_round_extras ;;
+        25) sec_round_extras ;;      26) sec_app_review ;;
         a) run_all ;;
         q) break ;;
         *) echo "Unknown choice." ;;
