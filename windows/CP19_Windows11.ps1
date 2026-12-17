@@ -49,6 +49,13 @@
     Scoring-category gaps: LibreOffice macro security, screen saver lock for every user, file permission audit
         (menu 20), IIS FTP anonymous per README, signed vendor installers when there is no winget, Verify results
         grouped by scoring category.
+    v4 (12/12/2026 state round lessons): the images were LOCKED on purpose. The script now starts with a lockdown
+        check (menu 21) that lists everything that would block or undo it - privileges taken away, Deny entries on
+        registry keys / services / folders, domain GPOs, Local Group Policy values, audit.csv and the "force audit
+        subcategory" switch - under "CHANGE THESE FIRST", then offers to unlock each one (yes / no / all).
+        Registry writes and quarantines that hit "access denied" ask, take ownership and retry once. After the
+        policy menus, Local Group Policy (Registry.pol) entries that would put old values back are listed and,
+        after asking, removed (backup kept). Audit policy: every subcategory Success and Failure, verified.
 #>
 
 $ErrorActionPreference = 'Continue'
@@ -81,8 +88,22 @@ function Split-List($s) { if ([string]::IsNullOrWhiteSpace($s)) { return @() }; 
 
 function Set-Reg {
     param([string]$Path, [string]$Name, $Value, [string]$Type = 'DWord')
-    if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
-    New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
+    # Remembered so Local Group Policy entries that would put the old value back can be found (Sync-LocalPolicy)
+    if ($Path -match '^HKLM:' -and $Type -eq 'DWord') { $script:WantedReg["$Path|$Name"] = $Value }
+    for ($try = 0; $try -lt 2; $try++) {
+        try {
+            if (-not (Test-Path $Path)) { New-Item -Path $Path -Force -ErrorAction Stop | Out-Null }
+            New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force -ErrorAction Stop | Out-Null
+            return
+        } catch {
+            # Locked image: the key denies Administrators. Ask, take ownership, retry once.
+            if ($try -eq 0 -and (Test-AccessDenied $_) -and (Ask-Unlock "registry key $Path")) {
+                if (Unlock-RegKey $Path) { continue }
+            }
+            Err "Could not set $Path\$Name = $Value ($($_.Exception.Message))"
+            return
+        }
+    }
 }
 
 # Get-LocalGroupMember throws "Failed to compare two elements" when a group holds an orphaned SID
@@ -145,11 +166,12 @@ function Move-ToQuarantine($path) {
     if (-not $path -or -not (Test-Path -LiteralPath $path)) { return }
     if ($path -match '(?i)\\(CP19|CCS)\\' -or $path -match '(?i)ccs') { Warn "Skipping scoring-client path $path"; return }
     $dest = Join-Path $QDir (((Split-Path $path -Leaf) + '.' + (Get-Date).Ticks + '.quarantine'))
-    try {
+    $moved = Invoke-Unlocked "quarantine $path" {
         Move-Item -LiteralPath $path -Destination $dest -Force -ErrorAction Stop
         Ok "Quarantined $path -> $dest"
         Add-Content (Join-Path $LogDir 'quarantine.log') "$(Get-Date) $path -> $dest"
-    } catch { Err "Could not move $path ($($_.Exception.Message)). Delete it by hand after ending the process." }
+    } { Unlock-Path $path; Unlock-Path (Split-Path $path -Parent) }
+    if (-not $moved) { Warn "Not moved: $path. If a process has it open, end the process and run this again." }
 }
 
 # secedit INF helpers ------------------------------------------------
@@ -185,6 +207,401 @@ function Import-SecPolicy($Lines, $Areas) {
     Remove-Item $cfg, $db -Force -ErrorAction SilentlyContinue
     if ($rc -eq 0) { Ok "secedit applied ($Areas)." } else { Warn "secedit returned $rc - check %windir%\security\logs\scesrv.log" }
     gpupdate /target:computer /force | Out-Null
+}
+
+# ------------------------------------------------------------ locked-down images (12/12 state round lessons)
+# The state round images were locked on purpose: Deny entries blocked Administrators on registry keys, services and
+# folders, privileges were taken away, and policy put back whatever the script changed. A member of Administrators
+# can always TAKE OWNERSHIP (SeTakeOwnershipPrivilege), and an owner can always rewrite the permissions, so each lock
+# can be opened. Nothing is unlocked without asking (answer 'all' once to stop asking).
+$script:UnlockAll      = $false
+$script:UnlockDeclined = @{}
+$script:PrivReady      = $false
+$script:WantedReg      = [ordered]@{}   # HKLM DWORDs this run set: "HKLM:\path|name" -> value
+$script:LocalPol       = "$env:SystemRoot\System32\GroupPolicy\Machine\Registry.pol"
+
+function Test-AccessDenied($e) {
+    $m = "$e"
+    if ($e -is [System.Management.Automation.ErrorRecord]) { $m = "$($e.Exception.GetType().Name) $($e.Exception.Message)" }
+    return ($m -match '(?i)UnauthorizedAccess|SecurityException|access (is )?denied|insufficient access|not have (the )?(required )?permission|0x80070005|registry access is not allowed')
+}
+function Ask-Unlock([string]$What) {
+    if ($script:UnlockAll) { Warn "Unlocking ('all' was answered): $What"; return $true }
+    if ($script:UnlockDeclined.ContainsKey($What)) { return $false }
+    $a = Read-Host "LOCKED: $What. Take ownership and give Administrators access back? (yes / no / all)"
+    if ($a -match '^all$') { $script:UnlockAll = $true; return $true }
+    if ($a -match '^(y|yes)$') { return $true }
+    $script:UnlockDeclined[$What] = $true
+    return $false
+}
+# Run an action; if it is denied, ask, run the unlock, and try once more.
+function Invoke-Unlocked([string]$What, [scriptblock]$Action, [scriptblock]$Unlock) {
+    try { & $Action | Out-Null; return $true }
+    catch {
+        $firstErr = $_
+        if (-not (Test-AccessDenied $firstErr)) { Err "$What : $($firstErr.Exception.Message)"; return $false }
+        if (-not (Ask-Unlock $What)) { Warn "$What : skipped (access denied)."; return $false }
+        & $Unlock | Out-Null
+        try { & $Action | Out-Null; Ok "$What : done after unlocking."; return $true }
+        catch { Err "$What still failed after unlocking: $($_.Exception.Message)"; return $false }
+    }
+}
+function Get-MySids {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $s = @($id.User.Value) + @($id.Groups | ForEach-Object { $_.Value }) + @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-544', 'S-1-5-32-545')
+    return @($s | Select-Object -Unique)
+}
+
+# Enable the privileges Administrators hold but are switched off by default (take ownership, backup/restore, security log).
+function Enable-AdminPrivileges {
+    if ($script:PrivReady) { return }
+    if (-not ('CP.TokenPriv' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+namespace CP {
+public static class TokenPriv {
+    [StructLayout(LayoutKind.Sequential, Pack = 1)] struct TP { public int Count; public long Luid; public int Attr; }
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr h, int access, ref IntPtr tok);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool LookupPrivilegeValue(string host, string name, ref long luid);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool AdjustTokenPrivileges(IntPtr tok, bool disableAll, ref TP state, int len, IntPtr prev, IntPtr retLen);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    public static bool Enable(string name) {
+        IntPtr tok = IntPtr.Zero;
+        if (!OpenProcessToken(GetCurrentProcess(), 0x28, ref tok)) return false;
+        try {
+            TP tp = new TP(); tp.Count = 1; tp.Attr = 2;
+            if (!LookupPrivilegeValue(null, name, ref tp.Luid)) return false;
+            if (!AdjustTokenPrivileges(tok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero)) return false;
+            return Marshal.GetLastWin32Error() == 0;   // 1300 = privilege not held
+        } finally { CloseHandle(tok); }
+    }
+}}
+'@
+    }
+    foreach ($p in 'SeTakeOwnershipPrivilege', 'SeRestorePrivilege', 'SeBackupPrivilege', 'SeSecurityPrivilege') {
+        if (-not [CP.TokenPriv]::Enable($p)) { Warn "Could not enable $p - it has been taken away from Administrators (see the lockdown check, menu 21)." }
+    }
+    $script:PrivReady = $true
+}
+
+# Files / folders: owner -> Administrators, Administrators + SYSTEM full control, Deny entries that hit you removed.
+function Unlock-Path([string]$Path, [switch]$Recurse) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    Enable-AdminPrivileges
+    $isDir = Test-Path -LiteralPath $Path -PathType Container
+    $ta = @('/f', $Path, '/a'); if ($Recurse -and $isDir) { $ta += @('/r', '/d', 'y') }
+    takeown @ta 2>&1 | Out-Null
+    $perm = 'F'; if ($isDir) { $perm = '(OI)(CI)F' }
+    $ia = @($Path, '/grant', "*S-1-5-32-544:$perm", "*S-1-5-18:$perm", '/c', '/q'); if ($Recurse -and $isDir) { $ia += '/t' }
+    icacls @ia 2>&1 | Out-Null
+    $mine = Get-MySids
+    $items = @(Get-Item -LiteralPath $Path -Force)
+    if ($Recurse -and $isDir) { $items += @(Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue) }
+    $n = 0
+    foreach ($it in $items) {
+        try {
+            $acl = $it.GetAccessControl('Access')
+            $deny = @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) |
+                      Where-Object { $_.AccessControlType -eq 'Deny' -and $mine -contains $_.IdentityReference.Value })
+            if ($deny.Count -eq 0) { continue }
+            foreach ($d in $deny) { [void]$acl.RemoveAccessRuleSpecific($d) }
+            $it.SetAccessControl($acl); $n++
+        } catch { Warn "$($it.FullName): $($_.Exception.Message)" }
+    }
+    Ok "Unlocked $Path (owner Administrators, full control$(if ($n) { ", Deny removed on $n item(s)" }))."
+    return $true
+}
+
+# Registry keys: take ownership (needs SeTakeOwnershipPrivilege), give Administrators full control, drop Deny entries.
+function Unlock-RegKey([string]$Path) {
+    Enable-AdminPrivileges
+    $root = $null
+    if ($Path -match '^(HKLM|HKEY_LOCAL_MACHINE):?\\') { $root = [Microsoft.Win32.Registry]::LocalMachine }
+    elseif ($Path -match '^(HKCU|HKEY_CURRENT_USER):?\\') { $root = [Microsoft.Win32.Registry]::CurrentUser }
+    elseif ($Path -match '^(HKU|HKEY_USERS):?\\') { $root = [Microsoft.Win32.Registry]::Users }
+    if (-not $root) { Err "Unlock-RegKey: unsupported path $Path"; return $false }
+    $sub = $Path -replace '^[^\\]+\\', ''
+    $rw = [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree
+    $k = $null
+    while ($sub) {      # a key that does not exist yet is created under its parent, so unlock the parent
+        try { $k = $root.OpenSubKey($sub, $rw, [System.Security.AccessControl.RegistryRights]::TakeOwnership) }
+        catch { Err "Cannot take ownership of $sub : $($_.Exception.Message)"; return $false }
+        if ($k) { break }
+        $sub = Split-Path $sub -Parent
+    }
+    if (-not $k) { return $false }
+    $admins = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    try {
+        $acl = $k.GetAccessControl([System.Security.AccessControl.AccessControlSections]::None)
+        $acl.SetOwner($admins); $k.SetAccessControl($acl); $k.Close()
+        $k = $root.OpenSubKey($sub, $rw, [System.Security.AccessControl.RegistryRights]'ChangePermissions, ReadPermissions')
+        $acl = $k.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+        $mine = Get-MySids
+        foreach ($r in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) {
+            if ($r.AccessControlType -eq 'Deny' -and $mine -contains $r.IdentityReference.Value) { [void]$acl.RemoveAccessRuleSpecific($r) }
+        }
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule($admins, 'FullControl', 'ContainerInherit', 'None', 'Allow')))
+        $k.SetAccessControl($acl); $k.Close()
+        if (@($acl.GetAccessRules($false, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -eq 'Deny' -and $mine -contains $_.IdentityReference.Value }).Count) {
+            Warn "$sub still inherits a Deny from its parent - unlock the parent key too."
+        }
+        Ok "Unlocked registry key $sub (owner Administrators, full control)."
+        return $true
+    } catch { Err "Unlock $sub : $($_.Exception.Message)"; return $false }
+}
+function Test-RegWritable([string]$Sub) {   # 'ok' / 'missing' / 'denied'
+    try { $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($Sub, $true); if ($k) { $k.Close(); return 'ok' }; return 'missing' }
+    catch { return 'denied' }
+}
+function Test-PathWritable([string]$Path) {
+    try {
+        if (Test-Path -LiteralPath $Path -PathType Container) {
+            $t = Join-Path $Path "cp_write_test_$((Get-Date).Ticks).tmp"
+            [IO.File]::WriteAllText($t, 'x'); Remove-Item -LiteralPath $t -Force -ErrorAction Stop
+        } else { $fs = [IO.File]::Open($Path, 'Open', 'ReadWrite', 'ReadWrite'); $fs.Close() }
+        return $true
+    } catch { return $false }
+}
+
+# Local Group Policy (gpedit.msc) stores Administrative Template values in Registry.pol and writes them back to the
+# registry at every policy refresh - so a planted weak value there silently undoes what Set-Reg changed.
+# Each entry also carries its byte range so single entries can be removed.
+function Read-RegistryPol([string]$File) {
+    $out = @()
+    if (-not (Test-Path -LiteralPath $File)) { return $out }
+    try { $b = [IO.File]::ReadAllBytes($File) } catch { return $out }
+    $u = [Text.Encoding]::Unicode
+    $i = 8                                                   # 'PReg' + version
+    while ($i + 2 -le $b.Length) {
+        if ($b[$i] -ne 0x5B -or $b[$i + 1] -ne 0) { $i += 2; continue }   # '['
+        $begin = $i
+        $i += 2
+        $f = @()
+        for ($n = 0; $n -lt 2; $n++) {                       # key ; value name ;
+            $start = $i
+            while ($i + 1 -lt $b.Length -and -not ($b[$i] -eq 0x3B -and $b[$i + 1] -eq 0)) { $i += 2 }
+            $f += $u.GetString($b, $start, $i - $start).TrimEnd([char]0)
+            $i += 2
+        }
+        if ($i + 12 -gt $b.Length) { break }
+        $type = [BitConverter]::ToInt32($b, $i); $i += 6
+        $size = [BitConverter]::ToInt32($b, $i); $i += 6
+        $val = $null
+        if ($size -ge 0 -and $i + $size -le $b.Length) {
+            if ($type -eq 4 -and $size -ge 4) { $val = [BitConverter]::ToUInt32($b, $i) }
+            elseif ($type -eq 1 -or $type -eq 2) { $val = $u.GetString($b, $i, $size).TrimEnd([char]0) }
+        }
+        $i += [Math]::Max($size, 0) + 2                      # data + ']'
+        $out += [pscustomobject]@{ Key = $f[0]; Name = $f[1]; Type = $type; Value = $val; Begin = $begin; End = $i }
+    }
+    return $out
+}
+function Remove-RegistryPolEntries([string]$File, $Entries) {
+    $b = [IO.File]::ReadAllBytes($File)
+    Copy-Item -LiteralPath $File "$File.cpbak_$Stamp" -Force
+    $ms = New-Object IO.MemoryStream
+    $pos = 0
+    foreach ($e in @($Entries | Sort-Object Begin)) {
+        if ($e.Begin -gt $pos) { $ms.Write($b, $pos, $e.Begin - $pos) }
+        $pos = $e.End
+    }
+    if ($pos -lt $b.Length) { $ms.Write($b, $pos, $b.Length - $pos) }
+    [IO.File]::WriteAllBytes($File, $ms.ToArray())
+}
+# Local Group Policy values that disagree with what this run set (or that delete it: "**del." entries)
+function Get-LocalPolConflicts {
+    $res = @()
+    foreach ($e in @(Read-RegistryPol $script:LocalPol)) {
+        $name = $e.Name; $del = $false
+        if ($name -match '^\*\*del\.(.+)$') { $name = $Matches[1]; $del = $true }
+        $k = "HKLM:\$($e.Key)|$name"
+        $hit = @($script:WantedReg.Keys | Where-Object { $_ -ieq $k })
+        if (-not $hit.Count) { continue }
+        $want = $script:WantedReg[$hit[0]]
+        if ($del -or ($e.Type -eq 4 -and "$($e.Value)" -ne "$want")) {
+            $gv = "$($e.Value)"; if ($del) { $gv = '(deleted)' }
+            $res += [pscustomobject]@{ Entry = $e; Path = "HKLM:\$($e.Key)"; Name = $name; Policy = $gv; Want = $want }
+        }
+    }
+    return $res
+}
+function Sync-LocalPolicy {
+    if (-not (Test-Path -LiteralPath $script:LocalPol) -or $script:WantedReg.Count -eq 0) { return }
+    $c = @(Get-LocalPolConflicts)
+    if ($c.Count -eq 0) { return }
+    Step 'LOCAL GROUP POLICY puts old values back'
+    Warn 'Local Group Policy (gpedit.msc) forces these values at every policy refresh, undoing the script:'
+    foreach ($x in $c) { Write-Host ("    {0}\{1}: policy = {2}, script = {3}" -f $x.Path, $x.Name, $x.Policy, $x.Want) }
+    if (-not (Ask "Remove those entries from Local Group Policy (backup kept) and re-apply the script's values?")) {
+        Warn 'Left as is - those settings will revert at the next gpupdate / reboot.'; return
+    }
+    $ok = Invoke-Unlocked 'Local Group Policy file Registry.pol' { Remove-RegistryPolEntries $script:LocalPol @($c | ForEach-Object Entry) } { Unlock-Path (Split-Path $script:LocalPol -Parent) -Recurse }
+    if (-not $ok) { return }
+    gpupdate /target:computer /force | Out-Null
+    foreach ($x in $c) { Set-Reg $x.Path $x.Name $x.Want }
+    $left = @(Get-LocalPolConflicts)
+    if ($left.Count) { Err "$($left.Count) value(s) still forced - check gpedit.msc > Computer Configuration > Administrative Templates." }
+    else { Ok "Local Group Policy no longer overrides the script ($($c.Count) entr$(if ($c.Count -eq 1) { 'y' } else { 'ies' }) removed; backup $script:LocalPol.cpbak_$Stamp)." }
+}
+
+function Get-Blockers {
+    $found = New-Object System.Collections.Generic.List[object]
+    function Add-Blocker($Area, $Item, $Problem, $Kind, $Target, $Extra) {
+        $found.Add([pscustomobject]@{ Area = $Area; Item = $Item; Problem = $Problem; Kind = $Kind; Target = $Target; Extra = $Extra })
+    }
+    $sids = Get-MySids
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+
+    # 1) Elevation and privileges an Administrator needs to open locks
+    if (-not ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        Add-Blocker 'Membership' $id.Name 'this window is not elevated / not an Administrator - right-click PowerShell > Run as administrator' 'info' $null $null
+    }
+    $priv = @(whoami /priv /fo csv 2>$null | ConvertFrom-Csv | ForEach-Object { $_.'Privilege Name' })
+    foreach ($p in 'SeTakeOwnershipPrivilege', 'SeBackupPrivilege', 'SeRestorePrivilege', 'SeSecurityPrivilege', 'SeDebugPrivilege') {
+        if ($priv.Count -and $priv -notcontains $p) { Add-Blocker 'Privilege' $p 'taken away from you by policy (needed to take ownership / fix locks)' 'priv' $p $null }
+    }
+
+    # 2) Policy that puts values back: domain GPOs (fix on the DC) and Local Group Policy
+    if ((Get-CimInstance Win32_ComputerSystem).PartOfDomain) {
+        $gp = @(gpresult /scope computer /r 2>$null)
+        $start = [Array]::IndexOf($gp, ($gp | Where-Object { $_ -match 'Applied Group Policy Objects' } | Select-Object -First 1))
+        if ($start -ge 0) {
+            $names = @(); for ($i = $start + 2; $i -lt $gp.Count -and $gp[$i].Trim(); $i++) { $names += $gp[$i].Trim() }
+            $names = @($names | Where-Object { $_ -notmatch '^Local Group Policy$' })
+            if ($names.Count) { Add-Blocker 'GPO' 'Domain policy' "domain GPOs apply here ($($names -join ', ')) - settings they force come back at every refresh; change them on the DC (gpmc.msc)" 'info' $null $null }
+        }
+    }
+    $pol = @(Read-RegistryPol $script:LocalPol)
+    if ($pol.Count) {
+        $weak = @($pol | Where-Object { $_.Key -match '(?i)Windows Defender|WindowsUpdate|Terminal Services|System$|Explorer|SmartScreen|Firewall|PowerShell|Installer|CredUI|WinRM' })
+        if ($weak.Count) {
+            $show = @($weak | Select-Object -First 5 | ForEach-Object { "$($_.Key | Split-Path -Leaf)\$($_.Name)=$($_.Value)" })
+            Add-Blocker 'GPO' 'Local Group Policy (gpedit.msc)' "forces $($weak.Count) security-related values ($($show -join '; ')...) - the script removes conflicting ones after it sets its own (Sync-LocalPolicy)" 'info' $null $null
+        }
+    }
+    if ((Test-Path -LiteralPath "$env:SystemRoot\System32\GroupPolicy") -and -not (Test-PathWritable "$env:SystemRoot\System32\GroupPolicy")) { Add-Blocker 'File' "$env:SystemRoot\System32\GroupPolicy" 'Administrators cannot write the Local Group Policy folder' 'file' "$env:SystemRoot\System32\GroupPolicy" $null }
+
+    # 3) Registry keys the script writes
+    $keys = 'SYSTEM\CurrentControlSet\Control\Lsa', 'SYSTEM\CurrentControlSet\Control\Session Manager',
+            'SYSTEM\CurrentControlSet\Control\Terminal Server', 'SYSTEM\CurrentControlSet\Control\Remote Assistance',
+            'SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest',
+            'SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters', 'SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters',
+            'SYSTEM\CurrentControlSet\Services\Eventlog\Security', 'SYSTEM\CurrentControlSet\Services\NetBT\Parameters',
+            'SYSTEM\CurrentControlSet\Services\Tcpip\Parameters',
+            'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System', 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer',
+            'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\CredUI', 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon',
+            'SOFTWARE\Policies\Microsoft\Windows Defender', 'SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU',
+            'SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services', 'SOFTWARE\Policies\Microsoft\Windows\System',
+            'SOFTWARE\Policies\Microsoft\Edge', 'SOFTWARE\Policies\Google\Chrome', 'SOFTWARE\Policies\Mozilla\Firefox'
+    foreach ($k in $keys) {
+        if ((Test-RegWritable $k) -eq 'denied') { Add-Blocker 'Registry' "HKLM\$k" 'Administrators cannot write it' 'reg' "HKLM:\$k" $null }
+    }
+
+    # 4) Services whose permissions deny administrators (cannot be stopped, disabled or reconfigured)
+    $denyTrustees = @('BA', 'WD', 'AU', 'SY', 'BU', 'IU')
+    foreach ($s in @(Get-Service -ErrorAction SilentlyContinue)) {
+        $sd = (sc.exe sdshow $s.Name 2>&1) -join ''
+        if ($sd -match 'FAILED 5' -and $s.Name -notmatch '^(WinDefend|Wd\w+|Sense|MDCoreSvc|SecurityHealthService|WaaSMedicSvc|sppsvc|TrustedInstaller|AppXSvc|ClipSVC|webthreatdefsvc|webthreatdefusersvc.*)$') { Add-Blocker 'Service' "$($s.Name) ($($s.DisplayName))" 'its permissions cannot even be read' 'svcsd' $s.Name $null; continue }
+        $hit = @([regex]::Matches($sd, '\(D;[^)]*;([A-Z]{2}|S-1-[0-9-]+)\)') | Where-Object { $denyTrustees -contains $_.Groups[1].Value -or $sids -contains $_.Groups[1].Value })
+        if ($hit.Count) { Add-Blocker 'Service' "$($s.Name) ($($s.DisplayName))" "denies administrators: $(($hit | ForEach-Object Value) -join ' ')" 'svc' $s.Name $sd }
+    }
+
+    # 5) Audit policy: can it be read and set at all, and do the old 9 categories override auditpol?
+    $ap = @(auditpol /get /category:* /r 2>&1)
+    if ($LASTEXITCODE -ne 0) { Add-Blocker 'Audit policy' 'auditpol' "cannot read the audit policy: $($ap | Select-Object -First 1)" 'info' $null $null }
+    $sceLocal = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' -Name SCENoApplyLegacyAuditPolicy -ErrorAction SilentlyContinue).SCENoApplyLegacyAuditPolicy
+    if ($sceLocal -ne 1) { Add-Blocker 'Audit policy' 'Force audit policy subcategory settings' 'is OFF - the old 9 audit categories can override what auditpol sets' 'reg1' 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa|SCENoApplyLegacyAuditPolicy' $null }
+    $auditCsv = "$env:SystemRoot\System32\GroupPolicy\Machine\Microsoft\Windows NT\Audit\audit.csv"
+    if (Test-Path -LiteralPath $auditCsv) {
+        $weak = @(Get-Content -LiteralPath $auditCsv -ErrorAction SilentlyContinue | Where-Object { $_ -match ',\{[0-9A-Fa-f-]+\},' -and ($_ -split ',')[-1].Trim() -ne '3' })
+        if ($weak.Count) { Add-Blocker 'Audit policy' 'Local Group Policy audit.csv' "sets $($weak.Count) audit subcategories below Success and Failure - auditpol changes get undone at refresh" 'auditcsv' $auditCsv $null }
+    }
+
+    # 6) Files and folders the script changes
+    foreach ($p in "$env:SystemRoot\System32\drivers\etc\hosts", 'C:\inetpub\wwwroot', 'C:\Users\Public\Desktop', "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp") {
+        if ((Test-Path -LiteralPath $p) -and -not (Test-PathWritable $p)) { Add-Blocker 'File' $p 'Administrators cannot write it' 'file' $p $null }
+    }
+    return ,$found
+}
+function Repair-Blocker($b) {
+    switch ($b.Kind) {
+        'priv' {
+            $L = Export-SecPolicy
+            $cur = Get-InfValue $L 'Privilege Rights' $b.Target
+            $set = @(); if ($cur) { $set = @($cur -split ',' | Where-Object { $_ }) }
+            if ($set -notcontains '*S-1-5-32-544') { $set += '*S-1-5-32-544' }
+            Set-InfValue $L 'Privilege Rights' $b.Target ($set -join ',')
+            Import-SecPolicy $L 'USER_RIGHTS'
+            Warn "$($b.Target): sign out and back in (or reboot) before it shows up in your token."
+        }
+        'reg'   { Unlock-RegKey $b.Target | Out-Null }
+        'file'  { Unlock-Path $b.Target -Recurse:(Test-Path -LiteralPath $b.Target -PathType Container) | Out-Null }
+        'svc' {
+            $new = $b.Extra
+            foreach ($m in [regex]::Matches($b.Extra, '\(D;[^)]*;([A-Z]{2}|S-1-[0-9-]+)\)')) { $new = $new.Replace($m.Value, '') }
+            if ($new -notmatch '\(A;[^)]*;;;BA\)') { $new = $new -replace '^D:', 'D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)' }
+            sc.exe sdset $b.Target $new | Out-Null
+            if ($LASTEXITCODE -eq 0) { Ok "Service $($b.Target): Deny entries removed." } else { Err "sc sdset $($b.Target) failed (exit $LASTEXITCODE)." }
+        }
+        'reg1' {      # Target = "HKLM:\path|name": set the DWORD to 1
+            $parts = $b.Target -split '\|', 2
+            Set-Reg $parts[0] $parts[1] 1
+            Ok "$($parts[0])\$($parts[1]) = 1"
+        }
+        'auditcsv' {  # Local Group Policy advanced audit: every subcategory to Success and Failure
+            $ok = Invoke-Unlocked "audit.csv" {
+                Copy-Item -LiteralPath $b.Target "$($b.Target).cpbak_$Stamp" -Force -ErrorAction Stop
+                $rows = @(Get-Content -LiteralPath $b.Target -ErrorAction Stop | ForEach-Object {
+                    if ($_ -match ',\{[0-9A-Fa-f-]+\},') { $c = $_ -split ','; $c[4] = 'Success and Failure'; $c[6] = '3'; $c -join ',' } else { $_ } })
+                $rows | Set-Content -LiteralPath $b.Target -Encoding ASCII -ErrorAction Stop
+            } { Unlock-Path (Split-Path $b.Target -Parent) -Recurse }
+            if ($ok) { gpupdate /target:computer /force | Out-Null; Ok 'Local Group Policy audit.csv: every subcategory Success and Failure.' }
+        }
+        'svcsd' {
+            # The service's own permissions are unreadable: remove its stored descriptor so Windows uses the default
+            $k = "HKLM:\SYSTEM\CurrentControlSet\Services\$($b.Target)\Security"
+            if ((Test-Path $k) -and (Unlock-RegKey $k)) {
+                Copy-Item $k "HKLM:\SYSTEM\CurrentControlSet\Services\$($b.Target)\Security.cpbak" -ErrorAction SilentlyContinue
+                Remove-ItemProperty -Path $k -Name 'Security' -ErrorAction SilentlyContinue
+                Warn "Service $($b.Target): permissions reset to the Windows default - takes effect after a REBOOT."
+            } else { Err "Service $($b.Target): could not reset its permissions." }
+        }
+        default { }
+    }
+}
+function Invoke-Lockdown([switch]$Startup) {
+    Step 'LOCKDOWN CHECK: is anything stopping this script from changing the system?'
+    Write-Host 'Checking privileges, policy, registry keys, services, audit policy and files (read-only, ~20 s)...'
+    $list = @(Get-Blockers)
+    if ($list.Count -eq 0) { Ok 'Nothing is locked - the script can change everything it needs.'; return }
+    Write-Host ''
+    Write-Host '=================  CHANGE THESE FIRST  =================' -ForegroundColor Red
+    Write-Host 'These will block or undo the script''s changes:' -ForegroundColor Red
+    $i = 0
+    foreach ($area in @($list | ForEach-Object Area | Select-Object -Unique)) {
+        Write-Host "`n  $area" -ForegroundColor Yellow
+        foreach ($b in @($list | Where-Object { $_.Area -eq $area })) {
+            $i++
+            $tag = ''; if ($b.Kind -eq 'info') { $tag = ' (fix by hand)' }
+            Write-Host ("   {0,2}. {1} - {2}{3}" -f $i, $b.Item, $b.Problem, $tag)
+        }
+    }
+    $list | Select-Object Area, Item, Problem, Kind | Format-Table -AutoSize -Wrap | Out-String -Width 220 | Out-File (Join-Path $LogDir "lockdown_$Stamp.txt")
+    Write-Host "`nSaved to $LogDir\lockdown_$Stamp.txt" -ForegroundColor Yellow
+    $fixable = @($list | Where-Object { $_.Kind -ne 'info' })
+    if ($fixable.Count -eq 0) { Warn 'None of these can be fixed automatically - handle them by hand, then rerun menu 21.'; return }
+    Write-Host "`n$($fixable.Count) of these can be unlocked by taking ownership (Administrators are always allowed to)."
+    $a = Read-Host 'Unlock them now? (yes = ask about each one / all = unlock all of them / no = leave them)'
+    if ($a -match '^all$') { $script:UnlockAll = $true }
+    elseif ($a -notmatch '^(y|yes)$') { Warn 'Left locked. Changes in those places will fail or be undone - rerun menu 21 to fix them later.'; return }
+    foreach ($b in $fixable) {
+        if (Ask-Unlock "$($b.Area): $($b.Item)") { Repair-Blocker $b }
+    }
+    Write-Host "`nChecking again..." -ForegroundColor Cyan
+    $left = @(Get-Blockers | Where-Object { $_.Kind -ne 'info' })
+    if ($left.Count -eq 0) { Ok 'Everything that could be unlocked is unlocked.' }
+    else { Err "Still locked ($($left.Count)):"; $left | ForEach-Object { Write-Host "    $($_.Area): $($_.Item) - $($_.Problem)" } }
 }
 
 # ------------------------------------------------------------ README answers
@@ -441,8 +858,18 @@ function Invoke-AccountPolicy {
 function Invoke-LocalPolicy {
     Step 'LOCAL POLICY: AUDITING'
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'SCENoApplyLegacyAuditPolicy' 1   # subcategory settings win
+    Enable-AdminPrivileges            # auditpol needs SeSecurityPrivilege
+    # The 9 old-style categories secpol.msc shows ("Audit account logon events" etc.). Keys score these by name
+    # (CP19 Server 2022: "Audit account login events [Failure]"), so they are set to Success+Failure (3) too.
+    $L = Export-SecPolicy
+    foreach ($k in 'AuditSystemEvents', 'AuditLogonEvents', 'AuditObjectAccess', 'AuditPrivilegeUse', 'AuditPolicyChange',
+                   'AuditAccountManage', 'AuditProcessTracking', 'AuditDSAccess', 'AuditAccountLogon') { Set-InfValue $L 'Event Audit' $k '3' }
+    Import-SecPolicy $L 'SECURITYPOLICY'
     auditpol /set /category:* /success:enable /failure:enable | Out-Null
+    if ($LASTEXITCODE -ne 0) { Err "auditpol /set failed (exit $LASTEXITCODE) - run menu 21 (lockdown check)." }
     auditpol /get /category:* | Out-File (Join-Path $LogDir 'auditpol.txt')
+    $notBoth = @(auditpol /get /category:* | Where-Object { $_ -match '^\s{2}\S' -and $_ -notmatch 'Success and Failure' })
+    if ($notBoth.Count) { Err "$($notBoth.Count) audit subcategories are NOT Success and Failure:"; $notBoth | ForEach-Object { Write-Host "    $($_.Trim())" } }
     Ok 'All audit categories set to Success and Failure (covers Account Logon, Credential Validation, Security State Change, File Share).'
 
     Step 'LOCAL POLICY: USER RIGHTS'
@@ -522,6 +949,7 @@ function Invoke-LocalPolicy {
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' 'ProtectionMode' 1
     Ok 'Security options set (blank passwords console-only, no anonymous SAM, SMB signing always, UAC, CAD, last user hidden).'
     Set-ScreenSaverLock
+    Sync-LocalPolicy
 }
 
 function Invoke-Defense {
@@ -571,6 +999,7 @@ function Invoke-Defense {
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance' 'fAllowToGetHelp' 0
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance' 'fAllowFullControl' 0
     Ok 'SmartScreen (block), AutoPlay off, SMB1 off, Remote Assistance off.'
+    Sync-LocalPolicy
 }
 
 function Invoke-RDP {
@@ -676,6 +1105,49 @@ function New-RequiredShare {
     Get-SmbShareAccess -Name $name | Format-Table -AutoSize
 }
 
+# Apache on Windows (CP18 Windows 11 Training 2: "Disable Apache server signature" - C:\Apache24\conf\httpd.conf).
+# ServerSignature Off hides the version footer on error pages; ServerTokens Prod hides it in the Server header.
+function Get-ApacheConfs {
+    $c = @('C:\Apache24\conf\httpd.conf', 'C:\Apache2\conf\httpd.conf', 'C:\xampp\apache\conf\httpd.conf')
+    foreach ($g in 'C:\Program Files\Apache*\conf\httpd.conf', 'C:\Program Files (x86)\Apache*\conf\httpd.conf', 'C:\wamp*\bin\apache\*\conf\httpd.conf') {
+        $c += @(Get-ChildItem -Path $g -ErrorAction SilentlyContinue | ForEach-Object FullName)
+    }
+    return @($c | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -Unique)
+}
+function Test-ApacheSignatureOff([string]$Conf) {
+    $L = @(Get-Content -LiteralPath $Conf)
+    $sig = @($L | Where-Object { $_ -match '^\s*ServerSignature\s+' }) | Select-Object -Last 1
+    $tok = @($L | Where-Object { $_ -match '^\s*ServerTokens\s+' }) | Select-Object -Last 1
+    return ($sig -match '(?i)ServerSignature\s+Off' -and $tok -match '(?i)ServerTokens\s+(Prod|ProductOnly)')
+}
+function Invoke-ApacheWin {
+    foreach ($conf in Get-ApacheConfs) {
+        if (Test-ApacheSignatureOff $conf) { Ok "Apache ${conf}: ServerSignature Off, ServerTokens Prod."; continue }
+        if (-not (Ask "Apache found ($conf). Turn the server signature off (ServerSignature Off, ServerTokens Prod)?")) { continue }
+        $bak = "$conf.cp_$Stamp"
+        $done = Invoke-Unlocked "edit $conf" {
+            Copy-Item -LiteralPath $conf $bak -Force -ErrorAction Stop
+            $L = @(Get-Content -LiteralPath $conf -ErrorAction Stop)
+            $L = @($L | ForEach-Object { if ($_ -match '^\s*#?\s*ServerSignature\s+') { 'ServerSignature Off' } elseif ($_ -match '^\s*#?\s*ServerTokens\s+') { 'ServerTokens Prod' } else { $_ } })
+            if (-not ($L -match '^ServerSignature Off$')) { $L += 'ServerSignature Off' }
+            if (-not ($L -match '^ServerTokens Prod$'))   { $L += 'ServerTokens Prod' }
+            # keep only the first of each (a later duplicate would win)
+            $seen = @{}; $L = @($L | Where-Object { if ($_ -match '^(ServerSignature|ServerTokens) ') { if ($seen[$Matches[1]]) { $false } else { $seen[$Matches[1]] = $true; $true } } else { $true } })
+            [IO.File]::WriteAllLines($conf, [string[]]$L)
+        } { Unlock-Path $conf }
+        if (-not $done) { continue }
+        $httpd = Join-Path (Split-Path (Split-Path $conf -Parent) -Parent) 'bin\httpd.exe'
+        if (Test-Path -LiteralPath $httpd) {
+            $out = & $httpd -t -f $conf 2>&1
+            if ($LASTEXITCODE -ne 0) { Err "httpd -t failed - restoring $conf. $($out | Select-Object -First 2)"; Copy-Item -LiteralPath $bak $conf -Force; continue }
+        }
+        foreach ($s in @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(Apache|httpd|wampapache)' -and $_.Status -eq 'Running' })) {
+            Restart-Service $s.Name -ErrorAction SilentlyContinue
+        }
+        Ok "Apache ${conf}: server signature off (backup $bak)."
+    }
+}
+
 function Invoke-Services {
     Step 'SERVICES'
     Get-ServiceAnswers
@@ -733,6 +1205,7 @@ function Invoke-Services {
     if ($script:KeepFTP) { Set-IISFtp }
     if ($script:KeepIIS -or (Test-Path $AppCmd)) { Invoke-IISHardening }
     if ($script:KeepIIS) { Warn 'IIS kept: also remove default/sample sites the README does not need.' }
+    Invoke-ApacheWin
 }
 
 function Invoke-Updates {
@@ -1589,6 +2062,7 @@ function Invoke-CIS {
     gpupdate /target:computer /force | Out-Null
     Warn 'Some CIS settings (LSA protection, SMB1 client driver) need a REBOOT to take effect.'
     Warn 'Left alone on purpose: renaming Administrator/Guest (the README may name them), denying network logon to local accounts, BitLocker and Credential Guard (VM images).'
+    Sync-LocalPolicy
 }
 
 function Invoke-Verify {
@@ -1605,6 +2079,11 @@ function Invoke-Verify {
     Chk 'Min password length >= 14'      { [int](Get-InfValue $L 'System Access' 'MinimumPasswordLength') -ge 14 }
     Chk 'Complexity on'                  { (Get-InfValue $L 'System Access' 'PasswordComplexity') -eq '1' }
     Chk 'Reversible encryption off'      { (Get-InfValue $L 'System Access' 'ClearTextPassword') -eq '0' }
+    Chk 'Audit: every subcategory Success and Failure' { @(auditpol /get /category:* | Where-Object { $_ -match '^\s{2}\S' -and $_ -notmatch 'Success and Failure' }).Count -eq 0 }
+    Chk 'Audit account logon events: Success and Failure (legacy)' { (Get-InfValue $L 'Event Audit' 'AuditAccountLogon') -eq '3' }
+    Chk 'Apache server signature off (if Apache)' { @(Get-ApacheConfs | Where-Object { -not (Test-ApacheSignatureOff $_) }).Count -eq 0 }
+    Chk 'Audit: force subcategory settings on (SCENoApplyLegacyAuditPolicy)' { (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa').SCENoApplyLegacyAuditPolicy -eq 1 }
+    Chk 'No Local Group Policy value undoing the script' { @(Get-LocalPolConflicts).Count -eq 0 }
     Chk 'Lockout threshold 5-50'         { $v = [int](Get-InfValue $L 'System Access' 'LockoutBadCount'); $v -ge 5 -and $v -le 50 }
     Chk 'Everyone not in network logon'  { (Get-InfValue $L 'Privilege Rights' 'SeNetworkLogonRight') -notmatch 'S-1-1-0' }
     Chk 'Firewall on (all profiles)'     { -not (Get-NetFirewallProfile | Where-Object { -not $_.Enabled }) }
@@ -1661,13 +2140,15 @@ function Invoke-Verify {
 }
 
 function Invoke-All {
+    Invoke-Lockdown
     Invoke-Users; Invoke-Groups; Invoke-Passwords; Invoke-AccountPolicy; Invoke-LocalPolicy
     Invoke-Defense; Invoke-RDP; Invoke-CIS; Invoke-PermissionAudit; Invoke-Shares; Invoke-Services; Invoke-Backdoors; Invoke-MalwareExtras; Invoke-Browsers; Invoke-Software
-    Invoke-Files; Invoke-Updates; Invoke-Verify
+    Invoke-Files; Invoke-Updates; Sync-LocalPolicy; Invoke-Verify
 }
 
 # ------------------------------------------------------------ start
 Clear-Host
+Invoke-Lockdown -Startup      # first: list everything that would block or undo the script ("change these first")
 Write-Host 'CRITICAL: Read the README and answer ALL forensics questions FIRST.' -ForegroundColor Red
 Write-Host 'Note the authorized users/admins, required groups, services (is Remote Desktop required?), shares and software.'
 if ((Get-CimInstance Win32_OperatingSystem).Caption -notmatch 'Windows 1[01]') { Warn "This does not look like Windows 11: $((Get-CimInstance Win32_OperatingSystem).Caption)" }
@@ -1691,6 +2172,7 @@ while ($true) {
    8) Shares (review / remove)              16) Create a required share
   18) Browsers + LibreOffice security       17) CIS benchmark extras (L1)
   20) File permission audit (OS perms)      19) Extra malware checks (web shells, hosts, WMI, sethc, Defender)
+  21) Lockdown check: what blocks changes (privileges, Deny entries, policy, audit) + unlock
    A) Run everything in recommended order    Q) Quit
 '@
     switch ((Read-Host 'Choice').ToLower()) {
@@ -1701,6 +2183,7 @@ while ($true) {
         '13' { Invoke-Updates }      '14' { Invoke-Verify }      '15' { Invoke-Forensics }
         '16' { New-RequiredShare }   '17' { Invoke-CIS }
         '18' { Invoke-Browsers }     '19' { Invoke-MalwareExtras }   '20' { Invoke-PermissionAudit }
+        '21' { Invoke-Lockdown; Sync-LocalPolicy }
         'a'  { Invoke-All }
         'q'  { Stop-Transcript | Out-Null; Write-Host "Done. Logs in $LogDir"; exit 0 }
         default { Write-Host 'Unknown choice.' }

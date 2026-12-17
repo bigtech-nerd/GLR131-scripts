@@ -50,6 +50,26 @@
     Scoring-category gaps: LibreOffice macro security, screen saver lock for every user, file permission audit
         (menu 20), IIS FTP anonymous per README, signed vendor installers when there is no winget, Verify results
         grouped by scoring category.
+    AFA round (afa.internal domain controller + DNS server):
+        Active Directory users when the server is a DC (unauthorized domain users, Domain Admins / Administrators /
+        Enterprise / Schema Admins and other privileged groups, password never expires / not required / reversible
+        encryption / no Kerberos pre-auth flags, domain Guest off, passwords reset with Set-ADAccountPassword),
+        domain password + lockout policy written to the Default Domain Policy GPO, DNS menu (21): zone transfers
+        off for every zone (afa.internal first), secure-only dynamic updates, contractor secondaries / forwarders /
+        conditional forwarders reported, critical services (AD DS, DNS, Netlogon, KDC...) kept running,
+        Wireshark/Npcap/Chrome/Notepad++/7-Zip/WinMerge never offered for removal, Chrome set as the default browser,
+        Action Center notifications kept on, leftover ntds.dit / zone-file copies found.
+    Locked-down images (state round: Enterprise Admins owned the policies, Deny entries blocked admins):
+        At START the script runs a read-only LOCKDOWN CHECK (also menu 22) and lists under "CHANGE THESE FIRST"
+        everything that would block or undo its changes: missing privileges (take ownership, security log), not a
+        Domain/Enterprise Admin, GPOs Domain Admins cannot edit or that Deny you, extra/enforced GPOs and what they
+        force, GPO scripts/preferences that re-apply settings, Deny entries on AD objects (domain, OUs, AdminSDHolder,
+        admin groups, every user), locked registry keys, services that deny administrators, locked files/SYSVOL, and
+        AUDIT POLICY a GPO would put back (audit.csv below Success+Failure, legacy categories, subcategory override
+        off). It asks before unlocking anything (yes = ask each / all / no), then checks again.
+        During every menu: a write that is denied asks "LOCKED: ... take ownership?" and retries once (registry,
+        AD users/groups/passwords, GPO files, quarantine). On a DC, menus 4/5/6/17 find each GPO that would undo
+        the new values, show GPO value -> script value, ask, write it IN the GPO, run gpupdate and prove it stuck.
 #>
 
 $ErrorActionPreference = 'Continue'
@@ -72,6 +92,26 @@ $script:NewUsers    = @()
 $script:IsDC        = ((Get-CimInstance Win32_OperatingSystem).ProductType -eq 2)
 $Me                 = $env:USERNAME
 
+# ------------------------------------------------------------ README profile (AFA Server 2022 round)
+# Business software the README says must stay installed and up to date: never offered for removal, even when a
+# name also appears in the prohibited list below (Wireshark needs Npcap to capture, so Npcap stays too).
+$script:RequiredSoftwareRx = '(?i)google chrome|notepad\+\+|7-zip|winmerge|wireshark|npcap'
+# Services the README calls critical, plus what Active Directory and DNS need to work. Never stopped or disabled;
+# set back to Automatic and started if a backdoor or a previous step turned them off.
+$script:CriticalServices = [ordered]@{
+    'NTDS'     = 'Active Directory Domain Services'
+    'DNS'      = 'DNS Server'
+    'Netlogon' = 'Netlogon'
+    'Kdc'      = 'Kerberos Key Distribution Center'
+    'ADWS'     = 'Active Directory Web Services'
+    'IsmServ'  = 'Intersite Messaging'
+    'DFSR'     = 'DFS Replication (SYSVOL)'
+    'W32Time'  = 'Windows Time (Kerberos needs it)'
+    'wscsvc'   = 'Security Center (README: Action Center monitoring)'
+}
+# DNS zones the README names: zone transfers to ANY server must be off ("afa.internal zone does not allow zone transfers")
+$script:ReadmeZones = @('afa.internal')
+
 # ------------------------------------------------------------ helpers
 function Step($m)  { Write-Host "`n======== $m ========" -ForegroundColor Cyan }
 function Ok($m)    { Write-Host "[+] $m" -ForegroundColor Green }
@@ -82,8 +122,22 @@ function Split-List($s) { if ([string]::IsNullOrWhiteSpace($s)) { return @() }; 
 
 function Set-Reg {
     param([string]$Path, [string]$Name, $Value, [string]$Type = 'DWord')
-    if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
-    New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
+    # Remembered so a DC can find the domain GPOs that would put the old value back (Sync-DcGpos)
+    if ($Path -match '^HKLM:' -and $Type -eq 'DWord') { $script:WantedReg["$Path|$Name"] = $Value }
+    for ($try = 0; $try -lt 2; $try++) {
+        try {
+            if (-not (Test-Path $Path)) { New-Item -Path $Path -Force -ErrorAction Stop | Out-Null }
+            New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force -ErrorAction Stop | Out-Null
+            return
+        } catch {
+            # Locked image: the key denies Administrators. Ask, take ownership, retry once.
+            if ($try -eq 0 -and (Test-AccessDenied $_) -and (Ask-Unlock "registry key $Path")) {
+                if (Unlock-RegKey $Path) { continue }
+            }
+            Err "Could not set $Path\$Name = $Value ($($_.Exception.Message))"
+            return
+        }
+    }
 }
 
 # Get-LocalGroupMember throws "Failed to compare two elements" when a group holds an orphaned SID
@@ -146,11 +200,12 @@ function Move-ToQuarantine($path) {
     if (-not $path -or -not (Test-Path -LiteralPath $path)) { return }
     if ($path -match '(?i)\\(CP19|CCS)\\' -or $path -match '(?i)ccs') { Warn "Skipping scoring-client path $path"; return }
     $dest = Join-Path $QDir (((Split-Path $path -Leaf) + '.' + (Get-Date).Ticks + '.quarantine'))
-    try {
+    $moved = Invoke-Unlocked "quarantine $path" {
         Move-Item -LiteralPath $path -Destination $dest -Force -ErrorAction Stop
         Ok "Quarantined $path -> $dest"
         Add-Content (Join-Path $LogDir 'quarantine.log') "$(Get-Date) $path -> $dest"
-    } catch { Err "Could not move $path ($($_.Exception.Message)). Delete it by hand after ending the process." }
+    } { Unlock-Path $path; Unlock-Path (Split-Path $path -Parent) }
+    if (-not $moved) { Warn "Not moved: $path. If a process has it open, end the process and run this again." }
 }
 
 # secedit INF helpers ------------------------------------------------
@@ -178,6 +233,18 @@ function Set-InfValue($Lines, $Section, $Key, $Value) {
     $Lines.Insert($sec + 1, "$Key = $Value")
 }
 function Import-SecPolicy($Lines, $Areas) {
+    # Remember what this run changes (compared with the policy in force now), so a DC can find the domain GPOs that
+    # would put the old values back at the next policy refresh (Sync-DcGpos).
+    $before = Export-SecPolicy
+    foreach ($sec in 'System Access', 'Privilege Rights', 'Event Audit') {
+        $s = $Lines.IndexOf("[$sec]"); if ($s -lt 0) { continue }
+        for ($i = $s + 1; $i -lt $Lines.Count -and $Lines[$i] -notmatch '^\['; $i++) {
+            if ($Lines[$i] -notmatch '^\s*([^=;]+?)\s*=\s*(.*)$') { continue }
+            $k = $Matches[1]; $v = $Matches[2].Trim()
+            $isSet = ($sec -eq 'Privilege Rights')
+            if ((ConvertTo-InfNorm (Get-InfValue $before $sec $k) -Set:$isSet) -ne (ConvertTo-InfNorm $v -Set:$isSet)) { $script:WantedInf["$sec|$k"] = $v }
+        }
+    }
     $cfg = Join-Path $env:TEMP "cp_sec_in_$((Get-Date).Ticks).inf"
     $db  = Join-Path $env:TEMP "cp_sec_$((Get-Date).Ticks).sdb"
     $Lines | Set-Content -Path $cfg -Encoding Unicode
@@ -186,6 +253,681 @@ function Import-SecPolicy($Lines, $Areas) {
     Remove-Item $cfg, $db -Force -ErrorAction SilentlyContinue
     if ($rc -eq 0) { Ok "secedit applied ($Areas)." } else { Warn "secedit returned $rc - check %windir%\security\logs\scesrv.log" }
     gpupdate /target:computer /force | Out-Null
+}
+
+# ------------------------------------------------------------ locked-down images
+# The state round image was locked on purpose: Enterprise Admins owned the GPOs, Deny entries blocked Administrators
+# on AD objects, registry keys, services and folders, and domain GPOs put back whatever the script changed locally.
+# A member of Administrators can always TAKE OWNERSHIP (SeTakeOwnershipPrivilege), and an owner can always rewrite
+# the permissions, so each lock can be opened. Nothing is unlocked without asking (answer 'all' once to stop asking).
+$script:UnlockAll      = $false
+$script:UnlockDeclined = @{}
+$script:PrivReady      = $false
+$script:WantedReg      = [ordered]@{}   # HKLM DWORDs this run set: "HKLM:\path|name" -> value
+$script:WantedInf      = [ordered]@{}   # secedit values this run changed: "Section|Key" -> value
+$script:WantAuditAll   = $false         # menu 5 set every audit subcategory to Success and Failure
+$script:ADDom          = $null
+$script:GpoDDP         = '{31B2F340-016D-11D2-945F-00C04FB984F9}'   # Default Domain Policy (same GUID in every domain)
+$script:GpoDDCP        = '{6AC1786C-016F-11D2-945F-00C04FB984F9}'   # Default Domain Controllers Policy
+
+function Test-AccessDenied($e) {
+    $m = "$e"
+    if ($e -is [System.Management.Automation.ErrorRecord]) { $m = "$($e.Exception.GetType().Name) $($e.Exception.Message)" }
+    return ($m -match '(?i)UnauthorizedAccess|SecurityException|access (is )?denied|insufficient access|not have (the )?(required )?permission|0x80070005|registry access is not allowed')
+}
+function Ask-Unlock([string]$What) {
+    if ($script:UnlockAll) { Warn "Unlocking ('all' was answered): $What"; return $true }
+    if ($script:UnlockDeclined.ContainsKey($What)) { return $false }
+    $a = Read-Host "LOCKED: $What. Take ownership and give Administrators access back? (yes / no / all)"
+    if ($a -match '^all$') { $script:UnlockAll = $true; return $true }
+    if ($a -match '^(y|yes)$') { return $true }
+    $script:UnlockDeclined[$What] = $true
+    return $false
+}
+# Run an action; if it is denied, ask, run the unlock, and try once more.
+function Invoke-Unlocked([string]$What, [scriptblock]$Action, [scriptblock]$Unlock) {
+    try { & $Action | Out-Null; return $true }
+    catch {
+        $firstErr = $_
+        if (-not (Test-AccessDenied $firstErr)) { Err "$What : $($firstErr.Exception.Message)"; return $false }
+        if (-not (Ask-Unlock $What)) { Warn "$What : skipped (access denied)."; return $false }
+        & $Unlock | Out-Null
+        try { & $Action | Out-Null; Ok "$What : done after unlocking."; return $true }
+        catch { Err "$What still failed after unlocking: $($_.Exception.Message)"; return $false }
+    }
+}
+function Get-MySids {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $s = @($id.User.Value) + @($id.Groups | ForEach-Object { $_.Value }) + @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-544', 'S-1-5-32-545')
+    return @($s | Select-Object -Unique)
+}
+function ConvertTo-SidString($ref) {
+    try {
+        if ($ref -is [Security.Principal.SecurityIdentifier]) { return $ref.Value }
+        return ([Security.Principal.NTAccount]"$ref").Translate([Security.Principal.SecurityIdentifier]).Value
+    } catch { return "$ref" }
+}
+# Normalise a secedit value for comparing. -Set: a list of accounts (user rights) where order and name-vs-SID do not matter.
+function ConvertTo-InfNorm($v, [switch]$Set) {
+    if ($null -eq $v) { return '' }
+    if (-not $Set) { return ("$v" -replace '\s', '') }
+    $items = @("$v" -split ',' | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ -ne '' } | ForEach-Object {
+        if ($_ -match '^\*S-1-') { $_.ToUpper() }
+        else { $sid = ConvertTo-SidString $_; if ($sid -match '^S-1-') { "*$sid" } else { $_ } }
+    })
+    return (($items | Sort-Object -Unique) -join ',')
+}
+function Get-Dom { if (-not $script:ADDom) { $script:ADDom = Get-ADDomain }; return $script:ADDom }
+function Get-ParentDN([string]$DN) { return ($DN -replace '^(?:\\,|[^,])+,', '') }
+
+# Enable the privileges Administrators hold but are switched off by default (take ownership, backup/restore, security log).
+function Enable-AdminPrivileges {
+    if ($script:PrivReady) { return }
+    if (-not ('CP.TokenPriv' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+namespace CP {
+public static class TokenPriv {
+    [StructLayout(LayoutKind.Sequential, Pack = 1)] struct TP { public int Count; public long Luid; public int Attr; }
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr h, int access, ref IntPtr tok);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool LookupPrivilegeValue(string host, string name, ref long luid);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool AdjustTokenPrivileges(IntPtr tok, bool disableAll, ref TP state, int len, IntPtr prev, IntPtr retLen);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    public static bool Enable(string name) {
+        IntPtr tok = IntPtr.Zero;
+        if (!OpenProcessToken(GetCurrentProcess(), 0x28, ref tok)) return false;
+        try {
+            TP tp = new TP(); tp.Count = 1; tp.Attr = 2;
+            if (!LookupPrivilegeValue(null, name, ref tp.Luid)) return false;
+            if (!AdjustTokenPrivileges(tok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero)) return false;
+            return Marshal.GetLastWin32Error() == 0;   // 1300 = privilege not held
+        } finally { CloseHandle(tok); }
+    }
+}}
+'@
+    }
+    foreach ($p in 'SeTakeOwnershipPrivilege', 'SeRestorePrivilege', 'SeBackupPrivilege', 'SeSecurityPrivilege') {
+        if (-not [CP.TokenPriv]::Enable($p)) { Warn "Could not enable $p - it has been taken away from Administrators (see the lockdown check)." }
+    }
+    $script:PrivReady = $true
+}
+
+# Files / folders: owner -> Administrators, Administrators + SYSTEM full control, Deny entries that hit you removed.
+function Unlock-Path([string]$Path, [switch]$Recurse) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    Enable-AdminPrivileges
+    $isDir = Test-Path -LiteralPath $Path -PathType Container
+    $ta = @('/f', $Path, '/a'); if ($Recurse -and $isDir) { $ta += @('/r', '/d', 'y') }
+    takeown @ta 2>&1 | Out-Null
+    $perm = 'F'; if ($isDir) { $perm = '(OI)(CI)F' }
+    $ia = @($Path, '/grant', "*S-1-5-32-544:$perm", "*S-1-5-18:$perm", '/c', '/q'); if ($Recurse -and $isDir) { $ia += '/t' }
+    icacls @ia 2>&1 | Out-Null
+    $mine = Get-MySids
+    $items = @(Get-Item -LiteralPath $Path -Force)
+    if ($Recurse -and $isDir) { $items += @(Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue) }
+    $n = 0
+    foreach ($it in $items) {
+        try {
+            $acl = $it.GetAccessControl('Access')
+            $deny = @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) |
+                      Where-Object { $_.AccessControlType -eq 'Deny' -and $mine -contains $_.IdentityReference.Value })
+            if ($deny.Count -eq 0) { continue }
+            foreach ($d in $deny) { [void]$acl.RemoveAccessRuleSpecific($d) }
+            $it.SetAccessControl($acl); $n++
+        } catch { Warn "$($it.FullName): $($_.Exception.Message)" }
+    }
+    Ok "Unlocked $Path (owner Administrators, full control$(if ($n) { ", Deny removed on $n item(s)" }))."
+    return $true
+}
+
+# Registry keys: take ownership (needs SeTakeOwnershipPrivilege), give Administrators full control, drop Deny entries.
+function Unlock-RegKey([string]$Path) {
+    Enable-AdminPrivileges
+    $root = $null
+    if ($Path -match '^(HKLM|HKEY_LOCAL_MACHINE):?\\') { $root = [Microsoft.Win32.Registry]::LocalMachine }
+    elseif ($Path -match '^(HKCU|HKEY_CURRENT_USER):?\\') { $root = [Microsoft.Win32.Registry]::CurrentUser }
+    elseif ($Path -match '^(HKU|HKEY_USERS):?\\') { $root = [Microsoft.Win32.Registry]::Users }
+    if (-not $root) { Err "Unlock-RegKey: unsupported path $Path"; return $false }
+    $sub = $Path -replace '^[^\\]+\\', ''
+    $rw = [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree
+    $k = $null
+    while ($sub) {      # a key that does not exist yet is created under its parent, so unlock the parent
+        try { $k = $root.OpenSubKey($sub, $rw, [System.Security.AccessControl.RegistryRights]::TakeOwnership) }
+        catch { Err "Cannot take ownership of $sub : $($_.Exception.Message)"; return $false }
+        if ($k) { break }
+        $sub = Split-Path $sub -Parent
+    }
+    if (-not $k) { return $false }
+    $admins = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    try {
+        $acl = $k.GetAccessControl([System.Security.AccessControl.AccessControlSections]::None)
+        $acl.SetOwner($admins); $k.SetAccessControl($acl); $k.Close()
+        $k = $root.OpenSubKey($sub, $rw, [System.Security.AccessControl.RegistryRights]'ChangePermissions, ReadPermissions')
+        $acl = $k.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+        $mine = Get-MySids
+        foreach ($r in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) {
+            if ($r.AccessControlType -eq 'Deny' -and $mine -contains $r.IdentityReference.Value) { [void]$acl.RemoveAccessRuleSpecific($r) }
+        }
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule($admins, 'FullControl', 'ContainerInherit', 'None', 'Allow')))
+        $k.SetAccessControl($acl); $k.Close()
+        if (@($acl.GetAccessRules($false, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -eq 'Deny' -and $mine -contains $_.IdentityReference.Value }).Count) {
+            Warn "HKLM\$sub still inherits a Deny from its parent - unlock the parent key too."
+        }
+        Ok "Unlocked registry key HKLM\$sub (owner Administrators, full control)."
+        return $true
+    } catch { Err "Unlock HKLM\$sub : $($_.Exception.Message)"; return $false }
+}
+
+# Active Directory objects. Only the DACL is written (SecurityMasks = Dacl), so it works without owner/SACL rights.
+# If even reading the permissions is denied, ownership is taken first (dsacls /takeownership).
+# -DeleteProtection also removes "Protect from accidental deletion" (needed only to delete the object).
+function Test-DeleteProtectAce($r) {
+    $delMask = 0x10000 -bor 0x40 -bor 0x2     # Delete, DeleteTree, DeleteChild
+    return ($r.IdentityReference.Value -eq 'S-1-1-0' -and (([int]$r.ActiveDirectoryRights) -band (-bnot $delMask)) -eq 0)
+}
+function Get-ADDenyAces([string]$DN) {     # Deny entries that hit you, or $null when the permissions cannot even be read
+    try {
+        $de = New-Object System.DirectoryServices.DirectoryEntry("LDAP://$($DN.Replace('/', '\/'))")
+        $de.Options.SecurityMasks = [System.DirectoryServices.SecurityMasks]::Dacl
+        $mine = Get-MySids
+        return ,@($de.ObjectSecurity.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
+                  Where-Object { $_.AccessControlType -eq 'Deny' -and $mine -contains $_.IdentityReference.Value -and -not (Test-DeleteProtectAce $_) })
+    } catch { return $null }
+}
+function Unlock-ADObject([string]$DN, [int]$Depth = 0, [switch]$DeleteProtection) {
+    if (-not $DN -or -not (Import-ADModule)) { return $false }
+    $mine = Get-MySids
+    $da = New-Object Security.Principal.SecurityIdentifier("$((Get-Dom).DomainSID.Value)-512")
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        if ($attempt -eq 1) { Enable-AdminPrivileges; dsacls "$DN" /takeownership 2>&1 | Out-Null; Warn "Took ownership of $DN" }
+        try {
+            $de = New-Object System.DirectoryServices.DirectoryEntry("LDAP://$($DN.Replace('/', '\/'))")
+            $de.Options.SecurityMasks = [System.DirectoryServices.SecurityMasks]::Dacl
+            $sec = $de.ObjectSecurity
+            $own = @(); $inh = 0
+            foreach ($r in @($sec.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))) {
+                if ($r.AccessControlType -ne 'Deny' -or $mine -notcontains $r.IdentityReference.Value) { continue }
+                if ((Test-DeleteProtectAce $r) -and -not $DeleteProtection) { continue }
+                if ($r.IsInherited) { $inh++ } else { $own += $r }
+            }
+            foreach ($r in $own) { [void]$sec.RemoveAccessRuleSpecific($r) }
+            $sec.AddAccessRule((New-Object System.DirectoryServices.ActiveDirectoryAccessRule($da, 'GenericAll', 'Allow')))
+            $de.CommitChanges()
+            Ok "$DN : Domain Admins have full control$(if ($own.Count) { "; removed $($own.Count) Deny entries" })."
+            if ($inh -and $Depth -lt 4) { Warn "$DN : $inh Deny entries are inherited from the parent - unlocking the parent too."; Unlock-ADObject (Get-ParentDN $DN) ($Depth + 1) -DeleteProtection:$DeleteProtection | Out-Null }
+            return $true
+        } catch {
+            if ($attempt -eq 1) { Err "Could not unlock $DN : $($_.Exception.Message)"; return $false }
+        }
+    }
+}
+
+# ------------------------------------------------------------ domain GPOs (domain controller)
+function Get-GpoPaths([string]$Guid) {
+    $dom = Get-Dom
+    $dir = "$env:SystemRoot\SYSVOL\domain\Policies\$Guid"
+    if (-not (Test-Path $dir)) { $dir = "\\$($dom.DNSRoot)\SYSVOL\$($dom.DNSRoot)\Policies\$Guid" }
+    return [pscustomobject]@{
+        Dir = $dir
+        Inf = Join-Path $dir 'MACHINE\Microsoft\Windows NT\SecEdit\GptTmpl.inf'
+        Ini = Join-Path $dir 'GPT.INI'
+        Csv = Join-Path $dir 'MACHINE\Microsoft\Windows NT\Audit\audit.csv'
+        Pol = Join-Path $dir 'MACHINE\Registry.pol'
+        DN  = "CN=$Guid,CN=Policies,CN=System,$($dom.DistinguishedName)"
+    }
+}
+function Get-GuidString($g) { return "{$($g.ToString().ToUpper())}" }
+# GPOs that apply to this DC, highest precedence first (site-linked GPOs are not listed).
+function Get-DcGpoLinks {
+    if (-not $script:IsDC -or -not (Import-ADModule)) { return @() }
+    try { Import-Module GroupPolicy -ErrorAction Stop } catch { Err "GroupPolicy module not available ($($_.Exception.Message)) - use gpmc.msc."; return @() }
+    $dom = Get-Dom
+    $target = $dom.DistinguishedName
+    try {
+        $parent = Get-ParentDN (Get-ADComputer $env:COMPUTERNAME -ErrorAction Stop).DistinguishedName
+        if ($parent -match '^OU=') { $target = $parent }
+    } catch {}
+    try { return @((Get-GPInheritance -Target $target -ErrorAction Stop).InheritedGpoLinks | Where-Object { $_.Enabled }) }
+    catch { Err "Cannot read the GPO links on $target : $($_.Exception.Message)"; return @() }
+}
+# Registry.pol (Administrative Templates): returns Key, Name, Type, Value for every entry.
+function Read-RegistryPol([string]$File) {
+    $out = @()
+    if (-not (Test-Path -LiteralPath $File)) { return $out }
+    try { $b = [IO.File]::ReadAllBytes($File) } catch { return $out }
+    $u = [Text.Encoding]::Unicode
+    $i = 8                                                   # 'PReg' + version
+    while ($i + 2 -le $b.Length) {
+        if ($b[$i] -ne 0x5B -or $b[$i + 1] -ne 0) { $i += 2; continue }   # '['
+        $i += 2
+        $f = @()
+        for ($n = 0; $n -lt 2; $n++) {                       # key ; value name ;
+            $start = $i
+            while ($i + 1 -lt $b.Length -and -not ($b[$i] -eq 0x3B -and $b[$i + 1] -eq 0)) { $i += 2 }
+            $f += $u.GetString($b, $start, $i - $start).TrimEnd([char]0)
+            $i += 2
+        }
+        if ($i + 12 -gt $b.Length) { break }
+        $type = [BitConverter]::ToInt32($b, $i); $i += 6
+        $size = [BitConverter]::ToInt32($b, $i); $i += 6
+        $val = $null
+        if ($size -ge 0 -and $i + $size -le $b.Length) {
+            if ($type -eq 4 -and $size -ge 4) { $val = [BitConverter]::ToUInt32($b, $i) }
+            elseif ($type -eq 1 -or $type -eq 2) { $val = $u.GetString($b, $i, $size).TrimEnd([char]0) }
+        }
+        $i += [Math]::Max($size, 0) + 2                      # data + ']'
+        $out += [pscustomobject]@{ Key = $f[0]; Name = $f[1]; Type = $type; Value = $val }
+    }
+    return $out
+}
+function Step-GpoVersion([string]$Guid, [string]$Label) {
+    $g = Get-GpoPaths $Guid
+    $script:NewGpoVer = 0
+    $ok = Invoke-Unlocked "raise the version of GPO '$Label'" {
+        $o = Get-ADObject $g.DN -Properties versionNumber -ErrorAction Stop
+        $script:NewGpoVer = [int]$o.versionNumber + 1
+        Set-ADObject $o -Replace @{ versionNumber = $script:NewGpoVer } -ErrorAction Stop
+    } { Unlock-ADObject $g.DN }
+    if (-not $ok) { Warn "GPO '$Label' version not raised: run 'gpupdate /force' and check gpmc.msc."; return }
+    [void](Invoke-Unlocked "update GPT.INI of GPO '$Label'" {
+        (Get-Content $g.Ini -ErrorAction Stop) -replace '^Version=\d+', "Version=$script:NewGpoVer" | Set-Content $g.Ini -Encoding ASCII -ErrorAction Stop
+    } { Unlock-Path $g.Dir -Recurse })
+    Ok "GPO '$Label' saved (version $script:NewGpoVer, backups in $LogDir)."
+}
+# Edit a GPO's security template (GptTmpl.inf): $Edit gets the line list. Asks to unlock SYSVOL when denied.
+function Update-GpoSecTemplate([string]$Guid, [string]$Label, [scriptblock]$Edit) {
+    $g = Get-GpoPaths $Guid
+    $L = New-Object 'System.Collections.Generic.List[string]'
+    if (Test-Path -LiteralPath $g.Inf) { foreach ($l in (Get-Content -LiteralPath $g.Inf)) { $L.Add($l) } }
+    else { foreach ($l in '[Unicode]', 'Unicode=yes', '[Version]', 'signature="$CHICAGO$"', 'Revision=1') { $L.Add($l) } }
+    & $Edit $L
+    $ok = Invoke-Unlocked "write the security template of GPO '$Label'" {
+        if (Test-Path -LiteralPath $g.Inf) { Copy-Item -LiteralPath $g.Inf (Join-Path $LogDir "GptTmpl.$((Get-Date).Ticks).bak") -Force }
+        New-Item -ItemType Directory -Force -Path (Split-Path $g.Inf) -ErrorAction Stop | Out-Null
+        $L | Set-Content -LiteralPath $g.Inf -Encoding Unicode -ErrorAction Stop
+    } { Unlock-Path $g.Dir -Recurse }
+    if ($ok) { Step-GpoVersion $Guid $Label }
+    return $ok
+}
+# Every subcategory a GPO's advanced audit policy (audit.csv) defines -> Success and Failure.
+function Set-GpoAuditAll([string]$Guid, [string]$Label) {
+    $g = Get-GpoPaths $Guid
+    if (-not (Test-Path -LiteralPath $g.Csv)) { return }
+    $ok = Invoke-Unlocked "write the audit policy of GPO '$Label'" {
+        Copy-Item -LiteralPath $g.Csv (Join-Path $LogDir "audit.$((Get-Date).Ticks).csv.bak") -Force
+        $out = foreach ($row in Get-Content -LiteralPath $g.Csv -ErrorAction Stop) {
+            $c = $row -split ','
+            if ($row -match ',\{[0-9A-Fa-f-]+\},' -and $c.Count -ge 7) { $c[4] = 'Success and Failure'; $c[6] = '3'; $c -join ',' } else { $row }
+        }
+        $out | Set-Content -LiteralPath $g.Csv -Encoding UTF8 -ErrorAction Stop
+    } { Unlock-Path $g.Dir -Recurse }
+    if ($ok) { Ok "GPO '$Label': every audit subcategory it sets is now Success and Failure."; Step-GpoVersion $Guid $Label }
+}
+function Unlock-Gpo([string]$Guid, [string]$Name) {
+    $g = Get-GpoPaths $Guid
+    Unlock-ADObject $g.DN | Out-Null
+    Unlock-Path $g.Dir -Recurse | Out-Null
+    foreach ($t in 'Domain Admins', 'Enterprise Admins') {
+        try { Set-GPPermission -Guid $Guid.Trim('{}') -TargetName $t -TargetType Group -PermissionLevel GpoEditDeleteModifySecurity -Replace -ErrorAction Stop | Out-Null; Ok "GPO '$Name': $t can edit it." }
+        catch { Warn "GPO '$Name' ($t): $($_.Exception.Message)" }
+    }
+}
+
+# Every setting this run changed that a GPO applying to this DC sets differently -> asks to change it IN the GPO,
+# then refreshes policy and checks the settings survived. Without this, a DC quietly undoes local changes.
+function Sync-DcGpos {
+    if (-not $script:IsDC) { return }
+    if ($script:WantedInf.Count -eq 0 -and $script:WantedReg.Count -eq 0 -and -not $script:WantAuditAll) { return }
+    Step 'DOMAIN GPOs THAT WOULD UNDO THESE SETTINGS (domain controller)'
+    $links = @(Get-DcGpoLinks)
+    if ($links.Count -eq 0) { Warn 'No GPO links could be read - check gpmc.msc by hand.'; return }
+    $auditCats = 'AuditSystemEvents', 'AuditLogonEvents', 'AuditObjectAccess', 'AuditPrivilegeUse', 'AuditPolicyChange',
+                 'AuditAccountManage', 'AuditProcessTracking', 'AuditDSAccess', 'AuditAccountLogon'
+    foreach ($ln in $links) {
+        $guid = Get-GuidString $ln.GpoId
+        $g = Get-GpoPaths $guid
+        $infFix = @(); $polFix = @(); $auditFix = $false
+        if (Test-Path -LiteralPath $g.Inf) {
+            $L = @(Get-Content -LiteralPath $g.Inf -ErrorAction SilentlyContinue)
+            foreach ($wk in @($script:WantedInf.Keys)) {
+                $parts = $wk -split '\|', 2
+                $have = Get-InfValue $L $parts[0] $parts[1]
+                if ($null -eq $have) { continue }
+                $isSet = ($parts[0] -eq 'Privilege Rights')
+                if ((ConvertTo-InfNorm $have -Set:$isSet) -ne (ConvertTo-InfNorm $script:WantedInf[$wk] -Set:$isSet)) {
+                    $infFix += [pscustomobject]@{ Section = $parts[0]; Key = $parts[1]; Have = $have; Want = $script:WantedInf[$wk] }
+                }
+            }
+            if ($script:WantAuditAll) {
+                foreach ($k in $auditCats) {
+                    $have = Get-InfValue $L 'Event Audit' $k
+                    if ($null -ne $have -and $have -ne '3') { $infFix += [pscustomobject]@{ Section = 'Event Audit'; Key = $k; Have = $have; Want = '3' } }
+                }
+            }
+            foreach ($wk in @($script:WantedReg.Keys)) {
+                $parts = $wk -split '\|', 2
+                $rk = 'MACHINE\' + ($parts[0] -replace '^HKLM:\\', '') + '\' + $parts[1]
+                $have = Get-InfValue $L 'Registry Values' $rk
+                if ($null -eq $have) { continue }
+                $want = "4,$($script:WantedReg[$wk])"
+                if (($have -replace '\s', '') -ne $want) { $infFix += [pscustomobject]@{ Section = 'Registry Values'; Key = $rk; Have = $have; Want = $want } }
+            }
+        }
+        foreach ($e in Read-RegistryPol $g.Pol) {
+            $name = $e.Name -replace '^\*\*del\.', ''
+            $wk = @($script:WantedReg.Keys | Where-Object { $_ -eq "HKLM:\$($e.Key)|$name" })
+            if ($wk.Count -eq 0) { continue }
+            $want = $script:WantedReg[$wk[0]]
+            $deleted = $e.Name -match '^\*\*del\.'
+            if ($deleted -or $e.Type -ne 4 -or $e.Value -ne $want) {
+                $have = $e.Value; if ($deleted) { $have = '(deleted by the GPO)' }
+                $polFix += [pscustomobject]@{ Key = $e.Key; Name = $name; Have = $have; Want = $want }
+            }
+        }
+        if ($script:WantAuditAll -and (Test-Path -LiteralPath $g.Csv)) {
+            $rows = @(Get-Content -LiteralPath $g.Csv | Where-Object { $_ -match ',\{[0-9A-Fa-f-]+\},' })
+            if (@($rows | Where-Object { ($_ -split ',')[-1].Trim() -ne '3' }).Count) { $auditFix = $true }
+        }
+        if ($infFix.Count -eq 0 -and $polFix.Count -eq 0 -and -not $auditFix) { continue }
+
+        $enf = ''; if ($ln.Enforced) { $enf = ', ENFORCED' }
+        Err "GPO '$($ln.DisplayName)' (linked at $($ln.Target)$enf) would put back:"
+        foreach ($f in $infFix) { Write-Host "    [$($f.Section)] $($f.Key): GPO '$($f.Have)' -> script '$($f.Want)'" }
+        foreach ($f in $polFix) { Write-Host "    HKLM\$($f.Key)\$($f.Name): GPO '$($f.Have)' -> script '$($f.Want)'" }
+        if ($auditFix) { Write-Host '    Advanced audit policy (audit.csv): some subcategories below Success and Failure' }
+        if (-not (Ask "Change these IN the GPO '$($ln.DisplayName)' to the script's values?")) { Warn 'Left as is - this GPO will undo them at the next policy refresh.'; continue }
+
+        if ($infFix.Count) {
+            [void](Update-GpoSecTemplate $guid $ln.DisplayName { param($T) foreach ($f in $infFix) { Set-InfValue $T $f.Section $f.Key $f.Want } })
+        }
+        if ($auditFix) { Set-GpoAuditAll $guid $ln.DisplayName }
+        foreach ($f in $polFix) {
+            [void](Invoke-Unlocked "set HKLM\$($f.Key)\$($f.Name) in GPO '$($ln.DisplayName)'" {
+                Set-GPRegistryValue -Guid $ln.GpoId -Key "HKLM\$($f.Key)" -ValueName $f.Name -Type DWord -Value ([int]$f.Want) -ErrorAction Stop | Out-Null
+            } { Unlock-Gpo $guid $ln.DisplayName })
+        }
+    }
+    # Refresh and prove the settings stick
+    gpupdate /target:computer /force | Out-Null
+    $now = Export-SecPolicy
+    $still = @()
+    foreach ($wk in @($script:WantedInf.Keys)) {
+        $parts = $wk -split '\|', 2
+        if ($parts[0] -eq 'Event Audit') { continue }
+        $isSet = ($parts[0] -eq 'Privilege Rights')
+        $have = Get-InfValue $now $parts[0] $parts[1]
+        if ((ConvertTo-InfNorm $have -Set:$isSet) -ne (ConvertTo-InfNorm $script:WantedInf[$wk] -Set:$isSet)) { $still += "[$($parts[0])] $($parts[1]) = '$have' (wanted '$($script:WantedInf[$wk])')" }
+    }
+    foreach ($wk in @($script:WantedReg.Keys)) {
+        $parts = $wk -split '\|', 2
+        $v = (Get-ItemProperty -Path $parts[0] -Name $parts[1] -ErrorAction SilentlyContinue).($parts[1])
+        if ($null -ne $v -and "$v" -ne "$($script:WantedReg[$wk])") { $still += "$($parts[0])\$($parts[1]) = $v (wanted $($script:WantedReg[$wk]))" }
+    }
+    if ($still.Count) {
+        Err "Still overridden after gpupdate ($($still.Count)) - a GPO you skipped, a site-linked GPO, or a lock:"
+        $still | Select-Object -First 40 | ForEach-Object { Write-Host "    $_" }
+    } else { Ok 'After gpupdate, every setting this run changed is still in force.' }
+}
+
+# ------------------------------------------------------------ lockdown pre-check
+# Read-only: finds everything that would stop the script from changing things. Each finding has a Kind the fixer
+# understands; 'info' findings cannot be fixed automatically.
+function Test-RegWritable([string]$Sub) {   # 'ok' / 'missing' / 'denied'
+    try { $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($Sub, $true); if ($k) { $k.Close(); return 'ok' }; return 'missing' }
+    catch { return 'denied' }
+}
+function Test-PathWritable([string]$Path) {
+    try {
+        if (Test-Path -LiteralPath $Path -PathType Container) {
+            $t = Join-Path $Path "cp_write_test_$((Get-Date).Ticks).tmp"
+            [IO.File]::WriteAllText($t, 'x'); Remove-Item -LiteralPath $t -Force -ErrorAction Stop
+        } else { $fs = [IO.File]::Open($Path, 'Open', 'ReadWrite', 'ReadWrite'); $fs.Close() }
+        return $true
+    } catch { return $false }
+}
+function Get-Blockers {
+    $found = New-Object System.Collections.Generic.List[object]
+    function Add-Blocker($Area, $Item, $Problem, $Kind, $Target, $Extra) {
+        $found.Add([pscustomobject]@{ Area = $Area; Item = $Item; Problem = $Problem; Kind = $Kind; Target = $Target; Extra = $Extra })
+    }
+    $sids = Get-MySids
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+
+    # 1) Privileges an Administrator needs to open locks
+    $priv = @(whoami /priv /fo csv 2>$null | ConvertFrom-Csv | ForEach-Object { $_.'Privilege Name' })
+    foreach ($p in 'SeTakeOwnershipPrivilege', 'SeBackupPrivilege', 'SeRestorePrivilege', 'SeSecurityPrivilege', 'SeDebugPrivilege') {
+        if ($priv.Count -and $priv -notcontains $p) { Add-Blocker 'Privilege' $p 'taken away from you by policy (needed to take ownership / fix locks)' 'priv' $p $null }
+    }
+
+    # 2) Domain: membership, GPOs, AD objects
+    if ($script:IsDC -and (Import-ADModule)) {
+        $dom = Get-Dom; $ds = $dom.DomainSID.Value
+        if ($sids -notcontains "$ds-512") {
+            # Group changes only reach the sign-in token at the next sign-in: tell "already added" apart from "not a member"
+            $inAD = $false
+            try { $inAD = @(Get-ADGroupMember -Identity "$ds-512" -Recursive -ErrorAction Stop | Where-Object { $_.SID.Value -eq $id.User.Value }).Count -gt 0 } catch {}
+            if ($inAD) { Add-Blocker 'Membership' $id.Name 'IS in Domain Admins in AD, but this sign-in does not have it yet - sign out and back in (or reboot) first' 'info' $null $null }
+            else { Add-Blocker 'Membership' $id.Name 'NOT in Domain Admins - most AD changes will be denied (fix adds you; then sign out and back in)' 'member' "$ds-512" $id.User.Value }
+        }
+        if ($sids -notcontains "$ds-519") { Add-Blocker 'Membership' $id.Name 'NOT in Enterprise Admins - GPOs / objects they locked must be opened by taking ownership' 'info' $null $null }
+        try {
+            $parent = Get-ParentDN (Get-ADComputer $env:COMPUTERNAME -ErrorAction Stop).DistinguishedName
+            if ($parent -ne $dom.DomainControllersContainer) { Add-Blocker 'GPO' 'This DC' "is in $parent, not the Domain Controllers OU - the Default Domain Controllers Policy does not apply" 'info' $null $null }
+        } catch {}
+        foreach ($ln in @(Get-DcGpoLinks)) {
+            $guid = Get-GuidString $ln.GpoId
+            $g = Get-GpoPaths $guid
+            $nm = "GPO '$($ln.DisplayName)'"
+            $perms = @(Get-GPPermission -Guid $ln.GpoId -All -ErrorAction SilentlyContinue)
+            $denied = @($perms | Where-Object { $_.Denied } | ForEach-Object { "$($_.Trustee.Name): $($_.Permission)" })
+            $daEdit = @($perms | Where-Object { $_.Trustee.Name -eq 'Domain Admins' -and -not $_.Denied -and "$($_.Permission)" -match 'Edit' })
+            $deny = Get-ADDenyAces $g.DN
+            if ($null -eq $deny) { Add-Blocker 'GPO' $nm 'its permissions cannot even be read' 'gpo' $guid $ln.DisplayName }
+            elseif ($denied.Count -or $deny.Count -or $daEdit.Count -eq 0 -or -not (Test-PathWritable $g.Dir)) {
+                $why = @(); if ($denied.Count) { $why += "Deny: $($denied -join '; ')" }; if ($daEdit.Count -eq 0) { $why += 'Domain Admins cannot edit it' }
+                if (-not (Test-PathWritable $g.Dir)) { $why += 'its SYSVOL folder is not writable' }
+                if ($deny.Count -and -not $denied.Count) { $why += "$($deny.Count) Deny entries on the GPO object" }
+                Add-Blocker 'GPO' $nm ($why -join '; ') 'gpo' $guid $ln.DisplayName
+            }
+            # What the GPO forces (changing these locally is undone at the next refresh; menus 4/5/6/17 offer to fix them IN the GPO)
+            $forces = @()
+            if (Test-Path -LiteralPath $g.Inf) {
+                $L = @(Get-Content -LiteralPath $g.Inf -ErrorAction SilentlyContinue)
+                foreach ($sec in 'Privilege Rights', 'System Access', 'Event Audit', 'Registry Values') {
+                    $s = [array]::IndexOf($L, "[$sec]")
+                    if ($s -lt 0) { continue }
+                    $n = 0; for ($i = $s + 1; $i -lt $L.Count -and $L[$i] -notmatch '^\['; $i++) { if ($L[$i] -match '=') { $n++ } }
+                    if ($n) { $forces += "$n $sec" }
+                }
+            }
+            if (Test-Path -LiteralPath $g.Csv) { $forces += 'advanced audit policy' }
+            # Audit policy this GPO would put back over auditpol (menu 5 sets every subcategory to Success and Failure)
+            if (Test-Path -LiteralPath $g.Csv) {
+                $weak = @(Get-Content -LiteralPath $g.Csv -ErrorAction SilentlyContinue | Where-Object { $_ -match ',\{[0-9A-Fa-f-]+\},' -and ($_ -split ',')[-1].Trim() -ne '3' })
+                if ($weak.Count) {
+                    $names = @($weak | ForEach-Object { ($_ -split ',')[2] } | Select-Object -First 6)
+                    Add-Blocker 'Audit policy' $nm "sets $($weak.Count) audit subcategories below Success and Failure ($($names -join ', ')...) - auditpol changes get undone" 'auditcsv' $guid $ln.DisplayName
+                }
+            }
+            if (Test-Path -LiteralPath $g.Inf) {
+                $L = @(Get-Content -LiteralPath $g.Inf -ErrorAction SilentlyContinue)
+                $legacy = @('AuditSystemEvents', 'AuditLogonEvents', 'AuditObjectAccess', 'AuditPrivilegeUse', 'AuditPolicyChange', 'AuditAccountManage',
+                            'AuditProcessTracking', 'AuditDSAccess', 'AuditAccountLogon' | Where-Object { $v = Get-InfValue $L 'Event Audit' $_; $null -ne $v -and $v -ne '3' })
+                $sce = Get-InfValue $L 'Registry Values' 'MACHINE\System\CurrentControlSet\Control\Lsa\SCENoApplyLegacyAuditPolicy'
+                $why = @()
+                if ($legacy.Count) { $why += "legacy audit categories below Success and Failure: $($legacy -join ', ')" }
+                if ($sce -and ($sce -replace '\s', '') -ne '4,1') { $why += '"Force audit policy subcategory settings" turned OFF (the old 9 categories then override auditpol)' }
+                if ($why.Count) { Add-Blocker 'Audit policy' $nm ($why -join '; ') 'auditinf' $guid $ln.DisplayName }
+            }
+            $pc = @(Read-RegistryPol $g.Pol).Count; if ($pc) { $forces += "$pc admin-template values" }
+            $enf = ''; if ($ln.Enforced) { $enf = ' [ENFORCED]' }
+            if ($forces.Count -and $guid -notin @($script:GpoDDP, $script:GpoDDCP)) {
+                Add-Blocker 'GPO' "$nm$enf" "extra GPO on this DC forcing: $($forces -join ', ') (local changes to those get undone)" 'info' $null $null
+            }
+            foreach ($f in 'Machine\Scripts\scripts.ini', 'Machine\Scripts\psscripts.ini', 'Machine\Preferences\ScheduledTasks\ScheduledTasks.xml',
+                           'Machine\Preferences\Services\Services.xml', 'Machine\Preferences\Registry\Registry.xml', 'Machine\Preferences\Groups\Groups.xml') {
+                if (Test-Path -LiteralPath (Join-Path $g.Dir $f)) { Add-Blocker 'GPO' $nm "has $f - it can re-apply users, groups, services or registry at every refresh (review in gpmc.msc)" 'info' $null $null }
+            }
+        }
+        $objs = [ordered]@{
+            'domain root'           = $dom.DistinguishedName
+            'Domain Controllers OU' = $dom.DomainControllersContainer
+            'Users container'       = $dom.UsersContainer
+            'AdminSDHolder'         = "CN=AdminSDHolder,CN=System,$($dom.DistinguishedName)"
+        }
+        foreach ($gn in 'Administrators', 'Domain Admins', 'Enterprise Admins', 'Schema Admins', 'Group Policy Creator Owners', 'Remote Desktop Users') {
+            $gg = Get-ADGroup -Filter "Name -eq '$gn'" -ErrorAction SilentlyContinue
+            if ($gg) { $objs["group $gn"] = $gg.DistinguishedName }
+        }
+        foreach ($u in @(Get-ADUser -Filter * -ErrorAction SilentlyContinue)) { $objs["user $($u.SamAccountName)"] = $u.DistinguishedName }
+        foreach ($k in $objs.Keys) {
+            $deny = Get-ADDenyAces $objs[$k]
+            if ($null -eq $deny) { Add-Blocker 'AD object' $k 'its permissions cannot even be read' 'adobj' $objs[$k] $null }
+            elseif ($deny.Count) {
+                $what = @($deny | ForEach-Object { "$(Get-SidName $_.IdentityReference.Value) denied $($_.ActiveDirectoryRights)" } | Select-Object -Unique)
+                Add-Blocker 'AD object' $k ($what -join '; ') 'adobj' $objs[$k] $null
+            }
+        }
+    }
+
+    # 3) Registry keys the script writes
+    $keys = 'SYSTEM\CurrentControlSet\Control\Lsa', 'SYSTEM\CurrentControlSet\Control\Session Manager',
+            'SYSTEM\CurrentControlSet\Control\Terminal Server', 'SYSTEM\CurrentControlSet\Control\Remote Assistance',
+            'SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest',
+            'SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters', 'SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters',
+            'SYSTEM\CurrentControlSet\Services\Netlogon\Parameters', 'SYSTEM\CurrentControlSet\Services\Eventlog\Security',
+            'SYSTEM\CurrentControlSet\Services\NetBT\Parameters', 'SYSTEM\CurrentControlSet\Services\Tcpip\Parameters',
+            'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System', 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer',
+            'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\CredUI', 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon',
+            'SOFTWARE\Policies\Microsoft\Windows Defender', 'SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU',
+            'SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services', 'SOFTWARE\Policies\Microsoft\Windows\System'
+    foreach ($k in $keys) {
+        if ((Test-RegWritable $k) -eq 'denied') { Add-Blocker 'Registry' "HKLM\$k" 'Administrators cannot write it' 'reg' "HKLM:\$k" $null }
+    }
+
+    # 4) Services whose permissions deny administrators (cannot be stopped, disabled or reconfigured)
+    $denyTrustees = @('BA', 'WD', 'AU', 'SY', 'DA', 'EA', 'BU', 'IU')
+    foreach ($s in @(Get-Service -ErrorAction SilentlyContinue)) {
+        $sd = (sc.exe sdshow $s.Name 2>&1) -join ''
+        if ($sd -match 'FAILED 5' -and $s.Name -notmatch '^(WinDefend|Wd\w+|Sense|MDCoreSvc|SecurityHealthService|WaaSMedicSvc|sppsvc|TrustedInstaller|AppXSvc|ClipSVC)$') { Add-Blocker 'Service' "$($s.Name) ($($s.DisplayName))" 'its permissions cannot even be read' 'svcsd' $s.Name $null; continue }
+        $hit = @([regex]::Matches($sd, '\(D;[^)]*;([A-Z]{2}|S-1-[0-9-]+)\)') | Where-Object { $denyTrustees -contains $_.Groups[1].Value -or $sids -contains $_.Groups[1].Value })
+        if ($hit.Count) { Add-Blocker 'Service' "$($s.Name) ($($s.DisplayName))" "denies administrators: $(($hit | ForEach-Object Value) -join ' ')" 'svc' $s.Name $sd }
+    }
+
+    # 5) Audit policy on this machine: can it be read and set at all?
+    $ap = @(auditpol /get /category:* /r 2>&1)
+    if ($LASTEXITCODE -ne 0) { Add-Blocker 'Audit policy' 'auditpol' "cannot read the audit policy: $($ap | Select-Object -First 1)" 'info' $null $null }
+    $sceLocal = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' -Name SCENoApplyLegacyAuditPolicy -ErrorAction SilentlyContinue).SCENoApplyLegacyAuditPolicy
+    if ($sceLocal -ne 1) { Add-Blocker 'Audit policy' 'Force audit policy subcategory settings' 'is OFF - the old 9 audit categories can override what auditpol sets' 'reg1' 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa|SCENoApplyLegacyAuditPolicy' $null }
+
+    # 6) Files and folders the script changes
+    $paths = @("$env:SystemRoot\System32\drivers\etc\hosts", 'C:\inetpub\wwwroot', 'C:\Users\Public\Desktop')
+    if ($script:IsDC) { $paths += "$env:SystemRoot\SYSVOL\domain\Policies" }
+    foreach ($p in $paths) {
+        if ((Test-Path -LiteralPath $p) -and -not (Test-PathWritable $p)) { Add-Blocker 'File' $p 'Administrators cannot write it' 'file' $p $null }
+    }
+    return ,$found
+}
+function Repair-Blocker($b) {
+    switch ($b.Kind) {
+        'priv' {
+            # Give the right back to Administrators locally; on a DC also in the GPO that took it away
+            $L = Export-SecPolicy
+            $cur = Get-InfValue $L 'Privilege Rights' $b.Target
+            $set = @(); if ($cur) { $set = @($cur -split ',' | Where-Object { $_ }) }
+            if ($set -notcontains '*S-1-5-32-544') { $set += '*S-1-5-32-544' }
+            Set-InfValue $L 'Privilege Rights' $b.Target ($set -join ',')
+            Import-SecPolicy $L 'USER_RIGHTS'
+            Sync-DcGpos
+            Warn "$($b.Target): sign out and back in (or reboot) before it shows up in your token."
+        }
+        'member' {
+            try {
+                Add-ADGroupMember -Identity $b.Target -Members $b.Extra -ErrorAction Stop
+                Ok "Added $($b.Item) to Domain Admins."
+            } catch {
+                if (Test-AccessDenied $_) { Unlock-ADObject (Get-ADGroup -Identity $b.Target).DistinguishedName | Out-Null
+                    try { Add-ADGroupMember -Identity $b.Target -Members $b.Extra -ErrorAction Stop; Ok "Added $($b.Item) to Domain Admins." }
+                    catch { Err "Still cannot add you to Domain Admins: $($_.Exception.Message). Sign in as another README admin and add $($b.Item) from there." } }
+                else { Err "Could not add you to Domain Admins: $($_.Exception.Message)" }
+            }
+            Warn 'Sign out and back in (or reboot) so the new membership is in your token, then run menu 22 again.'
+        }
+        'reg'   { Unlock-RegKey $b.Target | Out-Null }
+        'file'  { Unlock-Path $b.Target -Recurse:(Test-Path -LiteralPath $b.Target -PathType Container) | Out-Null }
+        'adobj' { Unlock-ADObject $b.Target | Out-Null }
+        'gpo'   { Unlock-Gpo $b.Target $b.Extra }
+        'svc' {
+            $new = $b.Extra
+            foreach ($m in [regex]::Matches($b.Extra, '\(D;[^)]*;([A-Z]{2}|S-1-[0-9-]+)\)')) { $new = $new.Replace($m.Value, '') }
+            if ($new -notmatch '\(A;[^)]*;;;BA\)') { $new = $new -replace '^D:', 'D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)' }
+            sc.exe sdset $b.Target $new | Out-Null
+            if ($LASTEXITCODE -eq 0) { Ok "Service $($b.Target): Deny entries removed." } else { Err "sc sdset $($b.Target) failed (exit $LASTEXITCODE)." }
+        }
+        'reg1' {      # Target = "HKLM:\path|name": set the DWORD to 1
+            $parts = $b.Target -split '\|', 2
+            Set-Reg $parts[0] $parts[1] 1
+            Ok "$($parts[0])\$($parts[1]) = 1"
+            Sync-DcGpos
+        }
+        'auditcsv' { Set-GpoAuditAll $b.Target $b.Extra }
+        'auditinf' {
+            [void](Update-GpoSecTemplate $b.Target $b.Extra {
+                param($T)
+                foreach ($k in 'AuditSystemEvents', 'AuditLogonEvents', 'AuditObjectAccess', 'AuditPrivilegeUse', 'AuditPolicyChange',
+                               'AuditAccountManage', 'AuditProcessTracking', 'AuditDSAccess', 'AuditAccountLogon') {
+                    if ($null -ne (Get-InfValue $T 'Event Audit' $k)) { Set-InfValue $T 'Event Audit' $k '3' }
+                }
+                $sk = 'MACHINE\System\CurrentControlSet\Control\Lsa\SCENoApplyLegacyAuditPolicy'
+                if ($null -ne (Get-InfValue $T 'Registry Values' $sk)) { Set-InfValue $T 'Registry Values' $sk '4,1' }
+            })
+        }
+        'svcsd' {
+            # The service's own permissions are unreadable: remove its stored descriptor so Windows uses the default
+            $k = "HKLM:\SYSTEM\CurrentControlSet\Services\$($b.Target)\Security"
+            if ((Test-Path $k) -and (Unlock-RegKey $k)) {
+                Copy-Item $k "HKLM:\SYSTEM\CurrentControlSet\Services\$($b.Target)\Security.cpbak" -ErrorAction SilentlyContinue
+                Remove-ItemProperty -Path $k -Name 'Security' -ErrorAction SilentlyContinue
+                Warn "Service $($b.Target): permissions reset to the Windows default - takes effect after a REBOOT."
+            } else { Err "Service $($b.Target): could not reset its permissions." }
+        }
+        default { }
+    }
+}
+function Invoke-Lockdown([switch]$Startup) {
+    Step 'LOCKDOWN CHECK: is anything stopping this script from changing the system?'
+    Write-Host 'Checking privileges, domain GPOs, AD objects, registry keys, services and files (read-only, ~30 s)...'
+    $list = @(Get-Blockers)
+    if ($list.Count -eq 0) { Ok 'Nothing is locked - the script can change everything it needs.'; return }
+    Write-Host ''
+    Write-Host '=================  CHANGE THESE FIRST  =================' -ForegroundColor Red
+    Write-Host 'These will block or undo the script''s changes:' -ForegroundColor Red
+    $i = 0
+    foreach ($area in @($list | ForEach-Object Area | Select-Object -Unique)) {
+        Write-Host "`n  $area" -ForegroundColor Yellow
+        foreach ($b in @($list | Where-Object { $_.Area -eq $area })) {
+            $i++
+            $tag = ''; if ($b.Kind -eq 'info') { $tag = ' (fix by hand)' }
+            Write-Host ("   {0,2}. {1} - {2}{3}" -f $i, $b.Item, $b.Problem, $tag)
+        }
+    }
+    $list | Select-Object Area, Item, Problem, Kind | Format-Table -AutoSize -Wrap | Out-String -Width 220 | Out-File (Join-Path $LogDir "lockdown_$Stamp.txt")
+    Write-Host "`nSaved to $LogDir\lockdown_$Stamp.txt" -ForegroundColor Yellow
+    $fixable = @($list | Where-Object { $_.Kind -ne 'info' })
+    if ($fixable.Count -eq 0) { Warn 'None of these can be fixed automatically - handle them in gpmc.msc / ADUC, then rerun menu 22.'; return }
+    Write-Host "`n$($fixable.Count) of these can be unlocked by taking ownership (Administrators are always allowed to)."
+    $a = Read-Host 'Unlock them now? (yes = ask about each one / all = unlock all of them / no = leave them)'
+    if ($a -match '^all$') { $script:UnlockAll = $true }
+    elseif ($a -notmatch '^(y|yes)$') { Warn 'Left locked. Changes in those places will fail or be undone - rerun menu 22 to fix them later.'; return }
+    foreach ($b in $fixable) {
+        if (Ask-Unlock "$($b.Area): $($b.Item)") { Repair-Blocker $b }
+    }
+    Write-Host "`nChecking again..." -ForegroundColor Cyan
+    $left = @(Get-Blockers | Where-Object { $_.Kind -ne 'info' })
+    if ($left.Count -eq 0) { Ok 'Everything that could be unlocked is unlocked.' }
+    else { Err "Still locked ($($left.Count)):"; $left | ForEach-Object { Write-Host "    $($_.Area): $($_.Item) - $($_.Problem)" } }
+    Warn 'Members of admin groups get their permissions copied from AdminSDHolder every 60 minutes: if AdminSDHolder was locked, unlock it too or the Deny entries come back.'
 }
 
 # ------------------------------------------------------------ README answers
@@ -284,9 +1026,202 @@ function Invoke-Forensics {
     Write-Host 'Other tools: Task Manager > right-click process > Open file location; netstat -abn -p tcp; certutil -hashfile <file> SHA256'
 }
 
+# ------------------------------------------------------------ Active Directory (domain controller)
+function Import-ADModule {
+    if (Get-Module ActiveDirectory) { return $true }
+    try { Import-Module ActiveDirectory -ErrorAction Stop; return $true }
+    catch { Err "ActiveDirectory PowerShell module not available ($($_.Exception.Message)). Use Active Directory Users and Computers."; return $false }
+}
+# Privileged AD groups a non-admin must not be in. The first two make someone an administrator of the DC.
+$script:ADAdminGroups = @('Administrators', 'Domain Admins')
+$script:ADOtherPrivGroups = @('Enterprise Admins', 'Schema Admins', 'Account Operators', 'Backup Operators', 'Server Operators',
+                              'Print Operators', 'DnsAdmins', 'Group Policy Creator Owners', 'Key Admins', 'Enterprise Key Admins', 'Cert Publishers')
+
+function Invoke-ADUsers {
+    Step 'USER AUDITING (ACTIVE DIRECTORY - this server is a domain controller)'
+    if (-not (Import-ADModule)) { return }
+    Get-Users
+    $all = @(@($script:AuthUsers) + @($script:AuthAdmins) | Where-Object { $_ })
+    if ($all.Count -eq 0) { Warn 'No users entered - skipping.'; return }
+    $builtin = @('Administrator', 'Guest', 'krbtgt', 'DefaultAccount')
+    $dom = Get-ADDomain
+
+    # Domain Guest off ("The Guest account is not enabled")
+    $g = Get-ADUser -Filter "SamAccountName -eq 'Guest'" -ErrorAction SilentlyContinue
+    if ($g -and $g.Enabled) {
+        [void](Invoke-Unlocked 'disable the domain Guest account' { Disable-ADAccount -Identity $g -ErrorAction Stop; Ok 'Disabled domain Guest' } { Unlock-ADObject $g.DistinguishedName })
+    }
+
+    # Create missing authorized users
+    foreach ($n in $all) {
+        if (Get-ADUser -Filter "SamAccountName -eq '$n'" -ErrorAction SilentlyContinue) { continue }
+        if (Ask "User $n is in the README but does not exist in $($dom.DNSRoot). Create it?") {
+            $pw = Read-Host "Password for new user $n (14+ chars, mixed)" -AsSecureString
+            try {
+                New-ADUser -Name $n -SamAccountName $n -UserPrincipalName "$n@$($dom.DNSRoot)" -AccountPassword $pw -Enabled $true -ChangePasswordAtLogon $true -ErrorAction Stop
+                $script:NewUsers += $n; Ok "Created $n"
+            } catch { Err "$n : $($_.Exception.Message)" }
+        }
+    }
+
+    # Unauthorized domain users (the migration contractor's accounts, planted accounts...)
+    foreach ($u in Get-ADUser -Filter * -Properties Enabled, Description, whenCreated) {
+        if ($builtin -contains $u.SamAccountName -or $u.SamAccountName -eq $Me -or $all -contains $u.SamAccountName) { continue }
+        Err "Unauthorized domain user: $($u.SamAccountName) (enabled=$($u.Enabled), created $($u.whenCreated), '$($u.Description)')"
+        if (Ask "Delete $($u.SamAccountName) from Active Directory?") {
+            Set-ADObject -Identity $u.DistinguishedName -ProtectedFromAccidentalDeletion $false -ErrorAction SilentlyContinue
+            [void](Invoke-Unlocked "delete AD user $($u.SamAccountName)" {
+                Remove-ADObject -Identity $u.DistinguishedName -Recursive -Confirm:$false -ErrorAction Stop
+                Ok "Removed $($u.SamAccountName)"
+            } { Unlock-ADObject $u.DistinguishedName -DeleteProtection; Unlock-ADObject (Get-ParentDN $u.DistinguishedName) -DeleteProtection })
+        }
+    }
+
+    # Administrators: every README admin must be one; nobody else may be (direct members of Administrators / Domain Admins)
+    $da = 'Domain Admins'
+    foreach ($n in $script:AuthAdmins) {
+        $u = Get-ADUser -Filter "SamAccountName -eq '$n'" -ErrorAction SilentlyContinue
+        if (-not $u) { continue }
+        $isAdmin = @(Get-ADGroupMember -Identity 'Administrators' -Recursive -ErrorAction SilentlyContinue | Where-Object { $_.SamAccountName -eq $n })
+        if (-not $isAdmin) {
+            [void](Invoke-Unlocked "add $n to $da" { Add-ADGroupMember -Identity $da -Members $u -ErrorAction Stop; Ok "$n added to $da (README administrator)" } { Unlock-ADObject (Get-ADGroup $da).DistinguishedName })
+        }
+    }
+    $okNested = '^(Domain Admins|Enterprise Admins)$'      # the default members of builtin Administrators
+    foreach ($grp in $script:ADAdminGroups) {
+        foreach ($m in @(Get-ADGroupMember -Identity $grp -ErrorAction SilentlyContinue)) {
+            $s = $m.SamAccountName
+            if ($m.objectClass -eq 'group') {
+                if ($grp -eq 'Administrators' -and $s -match $okNested) { continue }
+                Err "Group '$s' is nested inside '$grp' (its members are administrators)."
+                if (Ask "Remove group '$s' from '$grp'?") {
+                    [void](Invoke-Unlocked "remove group $s from $grp" { Remove-ADGroupMember -Identity $grp -Members $m -Confirm:$false -ErrorAction Stop; Ok "Removed $s from $grp" } { Unlock-ADObject (Get-ADGroup $grp).DistinguishedName })
+                }
+                continue
+            }
+            if ($s -eq 'Administrator' -or $s -eq $Me -or $script:AuthAdmins -contains $s) { continue }
+            [void](Invoke-Unlocked "remove $s from $grp" {
+                Remove-ADGroupMember -Identity $grp -Members $m -Confirm:$false -ErrorAction Stop; Ok "$s removed from $grp (not an admin in the README)"
+            } { Unlock-ADObject (Get-ADGroup $grp).DistinguishedName })
+        }
+    }
+    # Other privileged groups: only the built-in Administrator belongs in Enterprise/Schema Admins by default; the rest are empty
+    foreach ($grp in $script:ADOtherPrivGroups) {
+        foreach ($m in @(Get-ADGroupMember -Identity $grp -ErrorAction SilentlyContinue)) {
+            $s = $m.SamAccountName
+            if ($s -eq 'Administrator' -or $s -match '^(Domain Admins|Enterprise Admins|Domain Controllers)$') { continue }
+            $who = if ($script:AuthAdmins -contains $s) { 'a README admin' } else { 'NOT a README admin' }
+            Warn "$s ($($m.objectClass), $who) is in '$grp'."
+            if (Ask "Remove $s from '$grp'? (no only if the README wants it there)") {
+                [void](Invoke-Unlocked "remove $s from $grp" { Remove-ADGroupMember -Identity $grp -Members $m -Confirm:$false -ErrorAction Stop; Ok "Removed $s from $grp" } { Unlock-ADObject (Get-ADGroup $grp).DistinguishedName })
+            }
+        }
+    }
+
+    # Account flags on every authorized user ("password expires", "has a password", no reversible encryption,
+    # Kerberos pre-auth required (AS-REP roasting), no unconstrained delegation)
+    foreach ($n in $all) {
+        $u = Get-ADUser -Filter "SamAccountName -eq '$n'" -Properties PasswordNeverExpires, PasswordNotRequired, AllowReversiblePasswordEncryption, DoesNotRequirePreAuth, TrustedForDelegation, CannotChangePassword, ServicePrincipalName -ErrorAction SilentlyContinue
+        if (-not $u) { continue }
+        $fix = @()
+        if ($u.PasswordNeverExpires)              { $fix += 'password never expires' }
+        if ($u.PasswordNotRequired)               { $fix += 'password not required' }
+        if ($u.AllowReversiblePasswordEncryption) { $fix += 'reversible encryption' }
+        if ($u.DoesNotRequirePreAuth)             { $fix += 'no Kerberos pre-auth' }
+        if ($u.TrustedForDelegation)              { $fix += 'trusted for delegation' }
+        if ($u.CannotChangePassword)              { $fix += 'cannot change password' }
+        if ($fix) {
+            [void](Invoke-Unlocked "fix account flags of $n" {
+                Set-ADAccountControl -Identity $u -PasswordNeverExpires $false -PasswordNotRequired $false -AllowReversiblePasswordEncryption $false `
+                                     -DoesNotRequirePreAuth $false -TrustedForDelegation $false -CannotChangePassword $false -ErrorAction Stop
+                Ok "$n fixed: $($fix -join ', ')"
+            } { Unlock-ADObject $u.DistinguishedName })
+        }
+        if ($u.ServicePrincipalName) { Warn "$n has SPNs ($($u.ServicePrincipalName -join ', ')) - a person with an SPN can be Kerberoasted; remove in ADSI Edit if not a service." }
+        if (-not $u.Enabled -and (Ask "$n is authorized but DISABLED. Enable it?")) {
+            [void](Invoke-Unlocked "enable $n" { Enable-ADAccount -Identity $u -ErrorAction Stop; Ok "Enabled $n" } { Unlock-ADObject $u.DistinguishedName })
+        }
+    }
+    # Unauthorized users that slipped past (e.g. you answered no) still should not keep a no-password flag
+    foreach ($u in Get-ADUser -LDAPFilter '(userAccountControl:1.2.840.113556.1.4.803:=32)') {     # PASSWD_NOTREQD bit
+        if ($u.SamAccountName -eq 'Guest') { continue }
+        [void](Invoke-Unlocked "require a password for $($u.SamAccountName)" {
+            Set-ADAccountControl -Identity $u -PasswordNotRequired $false -ErrorAction Stop; Ok "$($u.SamAccountName): password now required"
+        } { Unlock-ADObject $u.DistinguishedName })
+    }
+    Get-ADUser -Filter * -Properties Enabled, PasswordNeverExpires, PasswordLastSet, LastLogonDate |
+        Select-Object SamAccountName, Enabled, PasswordNeverExpires, PasswordLastSet, LastLogonDate |
+        Format-Table -AutoSize | Out-String | Tee-Object (Join-Path $LogDir 'ad_users.txt')
+    Write-Host "Domain Admins : $((Get-ADGroupMember 'Domain Admins' | ForEach-Object SamAccountName) -join ', ')"
+    Write-Host "Administrators: $((Get-ADGroupMember 'Administrators' | ForEach-Object SamAccountName) -join ', ')"
+}
+
+function Invoke-ADPasswords {
+    Step 'SET PASSWORDS (ACTIVE DIRECTORY)'
+    if (-not (Import-ADModule)) { return }
+    Get-Users
+    $all = @(@($script:AuthUsers) + @($script:AuthAdmins) | Where-Object { $_ -and $_ -ne $Me })
+    Warn 'README admin passwords are not guaranteed current, and some are weak (e.g. "security1"): resetting them is expected.'
+    Write-Host "Authorized users (not you): $($all -join ' ')"
+    $t = Read-Host "Reset which? (blank = ALL of them, 'skip' = none, or names)"
+    if ($t -eq 'skip') { return }
+    $targets = @(Split-List $t); if ($targets.Count -eq 0) { $targets = @($all) }
+    $pw = Read-Host 'New password for those users (14+ chars, upper/lower/digit/symbol)' -AsSecureString
+    foreach ($n in $targets) {
+        [void](Invoke-Unlocked "reset the password of $n" { Set-ADAccountPassword -Identity $n -Reset -NewPassword $pw -ErrorAction Stop; Ok "Password set: $n" } {
+            $pu = Get-ADUser -Filter "SamAccountName -eq '$n'" -ErrorAction SilentlyContinue; if ($pu) { Unlock-ADObject $pu.DistinguishedName } })
+    }
+    Warn 'Your own password was not changed (README: not required for the auto-login account).'
+    foreach ($n in $script:NewUsers) { Set-ADUser -Identity $n -ChangePasswordAtLogon $true -ErrorAction SilentlyContinue; Ok "$n must change password at next logon" }
+}
+
+function Invoke-ADGroups {
+    Step 'GROUPS (ACTIVE DIRECTORY)'
+    if (-not (Import-ADModule)) { return }
+    while ($true) {
+        $g = Read-Host 'Group name (blank = done)'
+        if (-not $g) { break }
+        if (-not (Get-ADGroup -Filter "Name -eq '$g'" -ErrorAction SilentlyContinue)) {
+            if (-not (Ask "Group '$g' does not exist. Create it (global security group in Users)?")) { continue }
+            New-ADGroup -Name $g -SamAccountName $g -GroupScope Global -GroupCategory Security | Out-Null; Ok "Created group $g"
+        }
+        Write-Host "Members now: $((Get-ADGroupMember -Identity $g | ForEach-Object SamAccountName) -join ', ')"
+        foreach ($m in Split-List (Read-Host "Users to ADD to $g (blank = none)")) {
+            [void](Invoke-Unlocked "add $m to $g" { Add-ADGroupMember -Identity $g -Members $m -ErrorAction Stop; Ok "Added $m to $g" } { Unlock-ADObject (Get-ADGroup -Filter "Name -eq '$g'").DistinguishedName })
+        }
+        foreach ($m in Split-List (Read-Host "Users to REMOVE from $g (blank = none)")) {
+            [void](Invoke-Unlocked "remove $m from $g" { Remove-ADGroupMember -Identity $g -Members $m -Confirm:$false -ErrorAction Stop; Ok "Removed $m from $g" } { Unlock-ADObject (Get-ADGroup -Filter "Name -eq '$g'").DistinguishedName })
+        }
+    }
+}
+
+# Domain password/lockout policy. On a DC the effective values come from the Default Domain Policy GPO; setting only
+# the domain object (or local secedit) is overwritten at the next policy refresh, so both the GPO and the domain are set.
+function Set-ADPasswordPolicy($sa) {
+    if (-not (Import-ADModule)) { return }
+    $dom = Get-Dom
+    [void](Invoke-Unlocked 'set the domain password + lockout policy' {
+        Set-ADDefaultDomainPasswordPolicy -Identity $dom.DNSRoot -MinPasswordLength $sa.MinimumPasswordLength -ComplexityEnabled $true `
+            -PasswordHistoryCount $sa.PasswordHistorySize -MaxPasswordAge ([timespan]::FromDays($sa.MaximumPasswordAge)) `
+            -MinPasswordAge ([timespan]::FromDays($sa.MinimumPasswordAge)) -ReversibleEncryptionEnabled $false `
+            -LockoutThreshold $sa.LockoutBadCount -LockoutDuration ([timespan]::FromMinutes($sa.LockoutDuration)) `
+            -LockoutObservationWindow ([timespan]::FromMinutes($sa.ResetLockoutCount)) -ErrorAction Stop
+        Ok 'Domain password + lockout policy set on the domain.'
+    } { Unlock-ADObject $dom.DistinguishedName })
+
+    if (-not (Test-Path -LiteralPath (Get-GpoPaths $script:GpoDDP).Inf)) { Warn 'Default Domain Policy template not found - set the policy in gpmc.msc.'; return }
+    [void](Update-GpoSecTemplate $script:GpoDDP 'Default Domain Policy' {
+        param($T)
+        foreach ($k in 'MinimumPasswordLength', 'PasswordComplexity', 'PasswordHistorySize', 'MaximumPasswordAge', 'MinimumPasswordAge',
+                       'ClearTextPassword', 'LockoutBadCount', 'LockoutDuration', 'ResetLockoutCount') { Set-InfValue $T 'System Access' $k $sa[$k] }
+    })
+    gpupdate /target:computer /force | Out-Null
+    Sync-DcGpos      # another domain-linked GPO with higher precedence would win over the Default Domain Policy
+}
+
 function Invoke-Users {
     Step 'USER AUDITING'
-    if ($script:IsDC) { Warn 'This is a DOMAIN CONTROLLER: local-user cmdlets do not apply. Use Active Directory Users and Computers for users/groups.'; return }
+    if ($script:IsDC) { Invoke-ADUsers; return }
     Get-Users
     $all = @(@($script:AuthUsers) + @($script:AuthAdmins) | Where-Object { $_ })   # @() each: one name would otherwise be a string and "a"+"b" = "ab"
     if ($all.Count -eq 0) { Warn 'No users entered - skipping.'; return }
@@ -378,7 +1313,7 @@ function Invoke-Users {
 
 function Invoke-Passwords {
     Step 'SET PASSWORDS'
-    if ($script:IsDC) { Warn 'Domain controller: reset passwords in AD Users and Computers.'; return }
+    if ($script:IsDC) { Invoke-ADPasswords; return }
     Get-Users
     $all = @(@($script:AuthUsers) + @($script:AuthAdmins) | Where-Object { $_ -and $_ -ne $Me })
     Write-Host "Authorized users (not you): $($all -join ' ')"
@@ -395,7 +1330,7 @@ function Invoke-Passwords {
 
 function Invoke-Groups {
     Step 'GROUPS (README: "create group X", "add users to X", Remote Desktop Users...)'
-    if ($script:IsDC) { Warn 'Domain controller: manage groups in AD Users and Computers.'; return }
+    if ($script:IsDC) { Invoke-ADGroups; return }
     while ($true) {
         $g = Read-Host 'Group name (blank = done)'
         if (-not $g) { break }
@@ -415,7 +1350,6 @@ function Invoke-Groups {
 
 function Invoke-AccountPolicy {
     Step 'ACCOUNT POLICY (password + lockout)'
-    if ($script:IsDC) { Warn 'Domain controller: these values only stick if set in the Default Domain Policy GPO (gpmc.msc). Applying locally anyway.' }
     $L = Export-SecPolicy
     $sa = [ordered]@{
         MinimumPasswordLength = 14     # "A secure minimum password length is required" (CIS 1.1.4: 14)
@@ -434,14 +1368,26 @@ function Invoke-AccountPolicy {
     }
     foreach ($k in $sa.Keys) { Set-InfValue $L 'System Access' $k $sa[$k] }
     Import-SecPolicy $L 'SECURITYPOLICY'
+    if ($script:IsDC) { Set-ADPasswordPolicy $sa }
     net accounts | Out-String | Tee-Object (Join-Path $LogDir 'net_accounts.txt')
 }
 
 function Invoke-LocalPolicy {
     Step 'LOCAL POLICY: AUDITING'
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'SCENoApplyLegacyAuditPolicy' 1   # subcategory settings win
+    Enable-AdminPrivileges            # auditpol needs SeSecurityPrivilege
+    # The 9 old-style categories secpol.msc shows ("Audit account logon events" etc.). Keys score these by name
+    # (CP19 Server 2022: "Audit account login events [Failure]"), so they are set to Success+Failure (3) too.
+    $L = Export-SecPolicy
+    foreach ($k in 'AuditSystemEvents', 'AuditLogonEvents', 'AuditObjectAccess', 'AuditPrivilegeUse', 'AuditPolicyChange',
+                   'AuditAccountManage', 'AuditProcessTracking', 'AuditDSAccess', 'AuditAccountLogon') { Set-InfValue $L 'Event Audit' $k '3' }
+    Import-SecPolicy $L 'SECURITYPOLICY'
     auditpol /set /category:* /success:enable /failure:enable | Out-Null
+    if ($LASTEXITCODE -ne 0) { Err "auditpol /set failed (exit $LASTEXITCODE) - run menu 22 (lockdown check)." }
+    $script:WantAuditAll = $true      # a DC's GPOs are checked for audit settings that would undo this (Sync-DcGpos)
     auditpol /get /category:* | Out-File (Join-Path $LogDir 'auditpol.txt')
+    $notBoth = @(auditpol /get /category:* | Where-Object { $_ -match '^\s{2}\S' -and $_ -notmatch 'Success and Failure' })
+    if ($notBoth.Count) { Err "$($notBoth.Count) audit subcategories are NOT Success and Failure:"; $notBoth | ForEach-Object { Write-Host "    $($_.Trim())" } }
     Ok 'All audit categories set to Success and Failure (covers Account Logon, Credential Validation, Security State Change, File Share).'
 
     Step 'LOCAL POLICY: USER RIGHTS'
@@ -521,6 +1467,7 @@ function Invoke-LocalPolicy {
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' 'ProtectionMode' 1
     Ok 'Security options set (blank passwords console-only, no anonymous SAM, SMB signing always, UAC, CAD, last user hidden).'
     Set-ScreenSaverLock
+    Sync-DcGpos     # DC: put the same values into any GPO that would undo them
 }
 
 function Invoke-Defense {
@@ -570,6 +1517,19 @@ function Invoke-Defense {
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance' 'fAllowToGetHelp' 0
     Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance' 'fAllowFullControl' 0
     Ok 'SmartScreen (block), AutoPlay off, SMB1 off, Remote Assistance off.'
+
+    Step 'ACTION CENTER (README: enabled and monitoring security status)'
+    foreach ($h in @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer', 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\Explorer')) {
+        Remove-ItemProperty -Path $h -Name 'DisableNotificationCenter' -ErrorAction SilentlyContinue
+    }
+    foreach ($h in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer', 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer')) {
+        Remove-ItemProperty -Path $h -Name 'HideSCAHealth', 'NoToastApplicationNotification' -ErrorAction SilentlyContinue
+    }
+    Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender Security Center\Notifications' -Name 'DisableNotifications', 'DisableEnhancedNotifications' -ErrorAction SilentlyContinue
+    Set-Reg 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\PushNotifications' 'ToastEnabled' 1
+    Set-Service wscsvc -StartupType Automatic -ErrorAction SilentlyContinue; Start-Service wscsvc -ErrorAction SilentlyContinue
+    Ok 'Action Center / notifications not disabled by policy; Security Center service Automatic and running.'
+    Sync-DcGpos     # DC: Defender / firewall / SmartScreen values a GPO would undo
 }
 
 function Invoke-RDP {
@@ -672,6 +1632,49 @@ function New-RequiredShare {
     Get-SmbShareAccess -Name $name | Format-Table -AutoSize
 }
 
+# Apache on Windows (CP18 Windows 11 Training 2: "Disable Apache server signature" - C:\Apache24\conf\httpd.conf).
+# ServerSignature Off hides the version footer on error pages; ServerTokens Prod hides it in the Server header.
+function Get-ApacheConfs {
+    $c = @('C:\Apache24\conf\httpd.conf', 'C:\Apache2\conf\httpd.conf', 'C:\xampp\apache\conf\httpd.conf')
+    foreach ($g in 'C:\Program Files\Apache*\conf\httpd.conf', 'C:\Program Files (x86)\Apache*\conf\httpd.conf', 'C:\wamp*\bin\apache\*\conf\httpd.conf') {
+        $c += @(Get-ChildItem -Path $g -ErrorAction SilentlyContinue | ForEach-Object FullName)
+    }
+    return @($c | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -Unique)
+}
+function Test-ApacheSignatureOff([string]$Conf) {
+    $L = @(Get-Content -LiteralPath $Conf)
+    $sig = @($L | Where-Object { $_ -match '^\s*ServerSignature\s+' }) | Select-Object -Last 1
+    $tok = @($L | Where-Object { $_ -match '^\s*ServerTokens\s+' }) | Select-Object -Last 1
+    return ($sig -match '(?i)ServerSignature\s+Off' -and $tok -match '(?i)ServerTokens\s+(Prod|ProductOnly)')
+}
+function Invoke-ApacheWin {
+    foreach ($conf in Get-ApacheConfs) {
+        if (Test-ApacheSignatureOff $conf) { Ok "Apache ${conf}: ServerSignature Off, ServerTokens Prod."; continue }
+        if (-not (Ask "Apache found ($conf). Turn the server signature off (ServerSignature Off, ServerTokens Prod)?")) { continue }
+        $bak = "$conf.cp_$Stamp"
+        $done = Invoke-Unlocked "edit $conf" {
+            Copy-Item -LiteralPath $conf $bak -Force -ErrorAction Stop
+            $L = @(Get-Content -LiteralPath $conf -ErrorAction Stop)
+            $L = @($L | ForEach-Object { if ($_ -match '^\s*#?\s*ServerSignature\s+') { 'ServerSignature Off' } elseif ($_ -match '^\s*#?\s*ServerTokens\s+') { 'ServerTokens Prod' } else { $_ } })
+            if (-not ($L -match '^ServerSignature Off$')) { $L += 'ServerSignature Off' }
+            if (-not ($L -match '^ServerTokens Prod$'))   { $L += 'ServerTokens Prod' }
+            # keep only the first of each (a later duplicate would win)
+            $seen = @{}; $L = @($L | Where-Object { if ($_ -match '^(ServerSignature|ServerTokens) ') { if ($seen[$Matches[1]]) { $false } else { $seen[$Matches[1]] = $true; $true } } else { $true } })
+            [IO.File]::WriteAllLines($conf, [string[]]$L)
+        } { Unlock-Path $conf }
+        if (-not $done) { continue }
+        $httpd = Join-Path (Split-Path (Split-Path $conf -Parent) -Parent) 'bin\httpd.exe'
+        if (Test-Path -LiteralPath $httpd) {
+            $out = & $httpd -t -f $conf 2>&1
+            if ($LASTEXITCODE -ne 0) { Err "httpd -t failed - restoring $conf. $($out | Select-Object -First 2)"; Copy-Item -LiteralPath $bak $conf -Force; continue }
+        }
+        foreach ($s in @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(Apache|httpd|wampapache)' -and $_.Status -eq 'Running' })) {
+            Restart-Service $s.Name -ErrorAction SilentlyContinue
+        }
+        Ok "Apache ${conf}: server signature off (backup $bak)."
+    }
+}
+
 function Invoke-Services {
     Step 'SERVICES'
     Get-ServiceAnswers
@@ -701,6 +1704,7 @@ function Invoke-Services {
     if (-not $script:KeepIIS)   { $off['W3SVC'] = 'World Wide Web Publishing'; $off['WAS'] = 'Windows Process Activation'; $off['IISADMIN'] = 'IIS Admin' }
     if (-not $script:KeepPrint) { $off['Spooler'] = 'Print Spooler' }
     foreach ($n in $off.Keys) {
+        if ($script:CriticalServices.Contains($n)) { continue }
         $s = Get-Service -Name $n -ErrorAction SilentlyContinue
         if (-not $s) { continue }
         if ($s.Status -eq 'Running' -or $s.StartType -ne 'Disabled') {
@@ -717,9 +1721,71 @@ function Invoke-Services {
         $s = Get-Service -Name $n -ErrorAction SilentlyContinue
         if ($s -and $s.StartType -eq 'Disabled') { Set-Service $n -StartupType Automatic -ErrorAction SilentlyContinue; Start-Service $n -ErrorAction SilentlyContinue; Ok "Re-enabled $n" }
     }
+    if ($script:IsDC) { Set-CriticalServices }
     if ($script:KeepFTP) { Set-IISFtp }
     if ($script:KeepIIS -or (Test-Path $AppCmd)) { Invoke-IISHardening }
     if ($script:KeepIIS) { Warn 'IIS kept: also remove default/sample sites the README does not need.' }
+    Invoke-ApacheWin
+}
+
+# README: "ensure that the afa.internal zone does not allow zone transfers to any server". Every primary zone is
+# locked (a zone copy of _msdcs or a reverse zone leaks hostnames too); secure dynamic updates on AD-integrated zones.
+function Invoke-DNS {
+    Step 'DNS SERVER (zone transfers, dynamic updates, contractor leftovers)'
+    if (-not (Get-Command Get-DnsServerZone -ErrorAction SilentlyContinue)) { Warn 'DNS Server PowerShell module not found (is the DNS role installed?). Use dnsmgmt.msc > zone > Properties > Zone Transfers.'; return }
+    $svc = Get-Service DNS -ErrorAction SilentlyContinue
+    if ($svc -and ($svc.Status -ne 'Running' -or $svc.StartType -ne 'Automatic')) { Set-Service DNS -StartupType Automatic; Start-Service DNS -ErrorAction SilentlyContinue; Ok 'DNS Server service set to Automatic and started.' }
+    $zones = @(Get-DnsServerZone -ErrorAction SilentlyContinue | Where-Object { -not $_.IsAutoCreated -and $_.ZoneName -ne 'TrustAnchors' })
+    foreach ($rz in $script:ReadmeZones) { if ($zones.ZoneName -notcontains $rz) { Err "README zone $rz was not found on this DNS server - check dnsmgmt.msc." } }
+    foreach ($z in $zones) {
+        $n = $z.ZoneName
+        switch ($z.ZoneType) {
+            'Primary' {
+                $old = "$($z.SecureSecondaries)"; $sec = @($z.SecondaryServers) -join ', '
+                try { Set-DnsServerPrimaryZone -Name $n -SecureSecondaries NoTransfer -Notify NoNotify -ErrorAction Stop } catch { Warn "$n : $($_.Exception.Message) - trying dnscmd" }
+                # also clears the secondary / notify server lists (the contractor's server address)
+                dnscmd /ZoneResetSecondaries $n /NoXfr /NoNotify 2>$null | Out-Null
+                $now = (Get-DnsServerZone -Name $n).SecureSecondaries
+                if ("$now" -eq 'NoTransfer') { Ok "$n : zone transfers OFF (was $old$(if ($sec) { "; secondaries were $sec" }))" }
+                else { Err "$n : zone transfers still '$now' - set 'Allow zone transfers' OFF in dnsmgmt.msc > $n > Properties > Zone Transfers." }
+                if ($z.IsDsIntegrated -and "$($z.DynamicUpdate)" -ne 'Secure') {
+                    Set-DnsServerPrimaryZone -Name $n -DynamicUpdate Secure -ErrorAction SilentlyContinue; Ok "$n : dynamic updates now Secure only (was $($z.DynamicUpdate))"
+                } elseif (-not $z.IsDsIntegrated -and "$($z.DynamicUpdate)" -eq 'NonsecureAndSecure') {
+                    Warn "$n is file-backed and accepts NON-SECURE dynamic updates."
+                    if (Ask "Turn dynamic updates off for $n?") { Set-DnsServerPrimaryZone -Name $n -DynamicUpdate None; Ok "$n : dynamic updates off" }
+                }
+            }
+            'Secondary' {
+                Warn "Secondary zone $n pulls its data from $(@($z.MasterServers) -join ', ') (a contractor server?)."
+                if (Ask "Remove the secondary zone $n? (no if the README needs it)") { Remove-DnsServerZone -Name $n -Force; Ok "Removed secondary zone $n" }
+            }
+            'Stub' {
+                Warn "Stub zone $n points at $(@($z.MasterServers) -join ', ')."
+                if (Ask "Remove the stub zone $n?") { Remove-DnsServerZone -Name $n -Force; Ok "Removed stub zone $n" }
+            }
+            'Forwarder' {
+                Warn "Conditional forwarder $n sends queries to $(@($z.MasterServers) -join ', ')."
+                if (Ask "Remove the conditional forwarder $n? (no if the README needs it)") { Remove-DnsServerZone -Name $n -Force; Ok "Removed conditional forwarder $n" }
+            }
+        }
+    }
+    $fw = @((Get-DnsServerForwarder -ErrorAction SilentlyContinue).IPAddress | Where-Object { $_ })
+    if ($fw) { Warn "Server-wide forwarders: $($fw -join ', ') - remove any that point at the contractor (dnsmgmt.msc > server > Properties > Forwarders)." }
+    # Cache pollution / cache locking (spoofing resistance)
+    Set-DnsServerCache -PollutionProtection $true -LockingPercent 100 -ErrorAction SilentlyContinue
+    Ok 'DNS cache pollution protection on, cache locking 100%.'
+    Get-DnsServerZone | Where-Object { -not $_.IsAutoCreated } | Select-Object ZoneName, ZoneType, IsDsIntegrated, DynamicUpdate, SecureSecondaries |
+        Format-Table -AutoSize | Out-String | Tee-Object (Join-Path $LogDir 'dns_zones.txt')
+}
+
+# Critical services from the README (AD DS, DNS) and what they depend on: Automatic + running, never disabled.
+function Set-CriticalServices {
+    foreach ($n in $script:CriticalServices.Keys) {
+        $s = Get-Service -Name $n -ErrorAction SilentlyContinue
+        if (-not $s) { continue }
+        if ($s.StartType -ne 'Automatic') { Set-Service -Name $n -StartupType Automatic -ErrorAction SilentlyContinue; Ok "$($script:CriticalServices[$n]) ($n) set to Automatic" }
+        if ($s.Status -ne 'Running') { Start-Service -Name $n -ErrorAction SilentlyContinue; Ok "Started $($script:CriticalServices[$n]) ($n)" }
+    }
 }
 
 function Invoke-Updates {
@@ -740,7 +1806,7 @@ function Invoke-Updates {
 
     Step 'APPLICATION VERSIONS (update the ones the README/key care about)'
     $apps = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
-        Where-Object { $_.DisplayName -match '(?i)chrome|firefox|notepad\+\+|7-zip|libreoffice|thunderbird|wireshark|vlc|putty|filezilla|winscp|openrocket|adobe|java|python' } |
+        Where-Object { $_.DisplayName -match '(?i)chrome|firefox|notepad\+\+|7-zip|winmerge|libreoffice|thunderbird|wireshark|npcap|vlc|putty|filezilla|winscp|openrocket|adobe|java|python' } |
         Select-Object DisplayName, DisplayVersion, InstallLocation
     $apps | Format-Table -AutoSize
     Warn 'Update these IN PLACE (default install location - moving them is a penalty): Chrome = chrome://settings/help, Firefox = Help > About,'
@@ -899,7 +1965,11 @@ function Update-AppsDirect {
         @{ Name = 'Mozilla Firefox'; Match = '^Mozilla Firefox'; Signer = 'Mozilla Corporation'; Url = 'https://download.mozilla.org/?product=firefox-latest-ssl&os=win64&lang=en-US'; File = 'firefox-setup.exe'; Args = '/S' },
         @{ Name = 'Google Chrome'; Match = '^Google Chrome$'; Signer = 'Google LLC'; Url = 'https://dl.google.com/chrome/install/googlechromestandaloneenterprise64.msi'; File = 'chrome.msi'; Args = '' },
         @{ Name = 'Notepad++'; Match = '^Notepad\+\+'; Signer = 'Notepad\+\+|Don HO'; Url = 'github:notepad-plus-plus/notepad-plus-plus:Installer\.x64\.exe$'; File = 'npp-setup.exe'; Args = '/S' },
-        @{ Name = 'WinSCP'; Match = '^WinSCP'; Signer = 'Martin Prikryl'; Url = 'https://sourceforge.net/projects/winscp/files/latest/download'; File = 'winscp-setup.exe'; Args = '/VERYSILENT /NORESTART /ALLUSERS' }
+        @{ Name = 'WinSCP'; Match = '^WinSCP'; Signer = 'Martin Prikryl'; Url = 'https://sourceforge.net/projects/winscp/files/latest/download'; File = 'winscp-setup.exe'; Args = '/VERYSILENT /NORESTART /ALLUSERS' },
+        # Wireshark's installer upgrades in place and leaves the installed Npcap alone with /S
+        @{ Name = 'Wireshark'; Match = '^Wireshark'; Signer = 'Wireshark Foundation'; Url = 'https://2.na.dl.wireshark.org/win64/Wireshark-latest-x64.exe'; File = 'wireshark-setup.exe'; Args = '/S' },
+        # WinMerge: if the signer check refuses it, update by hand from winmerge.org (Help > Check for updates)
+        @{ Name = 'WinMerge'; Match = '^WinMerge'; Signer = 'WinMerge|Sawanaka'; Url = 'github:WinMerge/winmerge:-x64-Setup\.exe$'; File = 'winmerge-setup.exe'; Args = '/VERYSILENT /NORESTART /SP-' }
     )
     $dir = Join-Path $env:TEMP 'cp_app_updates'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -927,7 +1997,7 @@ function Update-AppsDirect {
         Ok "$($a.Name) updated (signed by $($sig.SignerCertificate.Subject))."
         Remove-Item $out -Force -ErrorAction SilentlyContinue
     }
-    Warn '7-Zip, LibreOffice, OpenRocket and other apps: update with their own installer or Help > Check for updates.'
+    Warn '7-Zip (7-zip.org installer over the top, same folder), LibreOffice, OpenRocket and other apps: update with their own installer or Help > Check for updates.'
 }
 
 # IIS FTP server kept: anonymous logins only if the README wants them
@@ -968,6 +2038,34 @@ function Install-WindowsUpdates {
     } catch { Err "Windows Update install failed: $($_.Exception.Message)" }
 }
 
+# README: "the default web browser for all users ... should be the latest stable version of Google Chrome".
+# Per-user choices are hash-protected, so the supported way is a default-associations file applied to every user
+# at sign-in (DISM import for new profiles + the "Set a default associations configuration file" policy).
+function Set-ChromeDefault {
+    $chrome = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $chrome) { Err 'Google Chrome is not installed - the README requires it as the default browser. Install it from google.com/chrome.'; return }
+    $xml = @'
+<?xml version="1.0" encoding="UTF-8"?>
+<DefaultAssociations>
+  <Association Identifier=".htm" ProgId="ChromeHTML" ApplicationName="Google Chrome" />
+  <Association Identifier=".html" ProgId="ChromeHTML" ApplicationName="Google Chrome" />
+  <Association Identifier=".shtml" ProgId="ChromeHTML" ApplicationName="Google Chrome" />
+  <Association Identifier=".xht" ProgId="ChromeHTML" ApplicationName="Google Chrome" />
+  <Association Identifier=".xhtml" ProgId="ChromeHTML" ApplicationName="Google Chrome" />
+  <Association Identifier="http" ProgId="ChromeHTML" ApplicationName="Google Chrome" />
+  <Association Identifier="https" ProgId="ChromeHTML" ApplicationName="Google Chrome" />
+</DefaultAssociations>
+'@
+    $f = 'C:\ProgramData\CP_DefaultAssociations.xml'
+    Set-Content -Path $f -Value $xml -Encoding UTF8
+    dism /online /Import-DefaultAppAssociations:$f | Out-Null
+    Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' 'DefaultAssociationsConfiguration' $f 'String'
+    Set-Reg 'HKLM:\SOFTWARE\Policies\Google\Chrome' 'DefaultBrowserSettingEnabled' 1
+    Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'DefaultBrowserSettingEnabled' 0
+    Ok "Chrome set as the default browser for all users ($chrome); takes effect at each user's next sign-in."
+    Warn 'Update Chrome to the latest stable: chrome://settings/help (or menu 13), and check Settings > Apps > Default apps after signing out/in.'
+}
+
 # Browser security settings are scored as "Application Security": pop-ups, Safe Browsing / SmartScreen,
 # dangerous downloads, saved passwords. Enterprise policies enforce them for every user.
 function Invoke-Browsers {
@@ -985,6 +2083,7 @@ function Invoke-Browsers {
     }
     Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'SmartScreenEnabled' 1
     Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'PreventSmartScreenPromptOverride' 1
+    Set-ChromeDefault
     # Firefox reads policies.json from its install folder (registry policies would make it ignore this file)
     $ff = @'
 {
@@ -1127,14 +2226,16 @@ $ProhibitedRx = '(?i)wireshark|npcap|winpcap|ccleaner|bittorrent|utorrent|qbitto
                 'solitaire|candy ?crush|teamviewer|anydesk|ammyy|radmin|logmein|keylogger|revo uninstaller|advanced systemcare|driver booster|' +
                 'iobit|mcafee webadvisor|tor browser|shareit|kazaa|\bemule\b|nicehash|\bxmrig\b|' +
                 '\bhfs\b|http file server|pinball|space cadet|minesweeper|sharphound|bloodhound|rubeus|powerview|' +
-                'kerbrute|lazagne|seatbelt|winpeas|impacket|\bchisel\b|ngrok|advanced ip scanner|netscan|softperfect'
+                'kerbrute|lazagne|seatbelt|winpeas|impacket|\bchisel\b|ngrok|advanced ip scanner|netscan|softperfect|' +
+                'mimikatz|adexplorer|pingcastle|adrecon|dsinternals|secretsdump|responder|crackmapexec|netexec|purple ?knight|ldapdomaindump'
 function Invoke-Software {
     Step 'PROHIBITED SOFTWARE'
     if ([string]::IsNullOrWhiteSpace($ProhibitedRx)) { Err 'Internal error: prohibited-software list is empty (an empty pattern matches EVERYTHING). Aborting this step.'; return }
     $keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
             'Registry::HKEY_USERS\*\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
     # SystemComponent=1 entries are hidden MSI sub-parts (e.g. 10+ "Python 3.x ..." pieces) - uninstall the parent product instead
-    $found = Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and $_.SystemComponent -ne 1 -and $_.DisplayName -match $ProhibitedRx }
+    $found = Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and $_.SystemComponent -ne 1 -and $_.DisplayName -match $ProhibitedRx -and $_.DisplayName -notmatch $script:RequiredSoftwareRx }
+    Write-Host "Kept (README business software): $(@(Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match $script:RequiredSoftwareRx -and $_.SystemComponent -ne 1 } | ForEach-Object DisplayName | Select-Object -Unique) -join ', ')" -ForegroundColor Green
     foreach ($a in $found) {
         Write-Host "`n$($a.DisplayName) $($a.DisplayVersion)  [$($a.InstallLocation)]" -ForegroundColor Yellow
         if (-not (Ask "Uninstall $($a.DisplayName)? (no if the README requires it)")) { continue }
@@ -1152,7 +2253,7 @@ function Invoke-Software {
     }
     # Store / AppX apps (Win11-style images: WildTangent, games, Jellyfin...)
     if (Get-Command Get-AppxPackage -ErrorAction SilentlyContinue) {
-        foreach ($p in Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $ProhibitedRx -or $_.Name -match '(?i)xbox|solitaire|candycrush|king\.com|wildtangent' }) {
+        foreach ($p in Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object { ($_.Name -match $ProhibitedRx -or $_.Name -match '(?i)xbox|solitaire|candycrush|king\.com|wildtangent') -and $_.Name -notmatch $script:RequiredSoftwareRx }) {
             if (Ask "Remove app package $($p.Name)?") { Remove-AppxPackage -Package $p.PackageFullName -AllUsers -ErrorAction SilentlyContinue; Ok "Removed $($p.Name)" }
         }
     }
@@ -1168,6 +2269,7 @@ function Invoke-Software {
         $depth = 0; if ($r -match '(?i)^C:\\Users\\') { $depth = 4 } elseif ($r -match '(?i)Program Files') { $depth = 1 }
         Get-ChildItem -LiteralPath $r -Recurse -Depth $depth -File -Force -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -notmatch '(?i)\\AppData\\Local\\(Microsoft|Packages|Temp\\.*\.tmp)' -and
+                           $_.FullName -notmatch '(?i)\\(Wireshark|Npcap)\\' -and $_.Name -notmatch $script:RequiredSoftwareRx -and
                            ($_.Name -match $ProhibitedRx -or $_.Name -match '(?i)^(nc|nc64|ncat|netcat|socat|mimikatz|pwdump|wce|procdump|psexec)\.exe$') }
     }
     foreach ($f in ($loose | Sort-Object FullName -Unique)) {
@@ -1183,6 +2285,7 @@ function Invoke-Software {
     $fRoots = @('C:\Users\*\*', 'C:\Users\*\*\*', 'C:\Users\*\*\*\*', 'C:\', 'C:\ProgramData', 'C:\Tools')
     $folders = Get-ChildItem $fRoots -Directory -Force -ErrorAction SilentlyContinue |
         Where-Object { $_.FullName -notmatch '(?i)\\AppData\\|^C:\\(Windows|Program Files|Program Files \(x86\)|ProgramData\\Microsoft)(\\|$)' -and
+                       $_.Name -notmatch $script:RequiredSoftwareRx -and
                        ($_.Name -match $ProhibitedRx -or $_.Name -match '(?i)^(netcat|nc|ncat|tini|brutus|cain|hashcat.*|hfs.*|pinball.*|spacecadet.*|sharphound.*|bloodhound.*|mimikatz.*)$') }
     foreach ($d in ($folders | Sort-Object FullName -Unique)) {
         if (Ask "Folder $($d.FullName) looks like prohibited software. Quarantine the whole folder?") {
@@ -1251,7 +2354,26 @@ function Invoke-Files {
                           $_.Name -match '(?i)crack|hack|brutus|hydra|darknet|exploit|keylog|\brat\b|nmap|wireshark|metasploit|\bcain\b|ripper|hashcat|ophcrack|pyrdp|backdoor|payload|revshell|webshell|torrent|mimikatz|sharphound|bloodhound|rubeus|powerview|kerbrute|lazagne|seatbelt|winpeas|impacket|\bhfs\b' }
     foreach ($a in $arc) {
         if ((Test-InShare $a.FullName) -or (Test-Protected $a.FullName)) { continue }
+        if ($a.Name -match $script:RequiredSoftwareRx) { Warn "README business software installer, kept: $($a.FullName)"; continue }
         if (Ask "Delete $($a.FullName)?") { Remove-Item -LiteralPath $a.FullName -Force; Ok "Deleted $($a.FullName)" }
+    }
+
+    # Domain controller leftovers from the migration contractor: copies of the AD database (ntds.dit, IFM media,
+    # SYSTEM/SECURITY hive dumps hold every password hash) and exported zone files (the hostname list the README
+    # says must not leave the company). The live files in C:\Windows\NTDS and C:\Windows\System32\dns are skipped.
+    if ($script:IsDC) {
+        Write-Host "`nCopies of the AD database, registry hives or DNS zone exports:" -ForegroundColor Yellow
+        $dcRoots = @('C:\Users') + @($arcRoots | Where-Object { $_ -notmatch '(?i)^C:\\Users$' })
+        $dcHits = Get-ChildItem -LiteralPath $dcRoots -Recurse -Depth 6 -File -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch '(?i)^C:\\Windows\\|\\AppData\\Local\\Microsoft\\' -and
+                           ($_.Name -match '(?i)^ntds\.(dit|jfm)$|^(SYSTEM|SECURITY|SAM)(\.(hiv|hive|save|bak|reg))?$|\.zone$|^(afa\.internal|_msdcs).*\.(dns|txt|bak|csv)$|zone.?(dump|export|transfer)' -or
+                            $_.FullName -match '(?i)\\(Active Directory|registry)\\(ntds\.dit|SYSTEM|SECURITY)$') }
+        foreach ($h in $dcHits) {
+            if (Test-Protected $h.FullName) { continue }
+            Err "  $($h.FullName)  ($([math]::Round($h.Length / 1KB)) KB, $($h.LastWriteTime))"
+            if (Ask '  Delete this copy? (answer any forensics question about it first)') { Remove-Item -LiteralPath $h.FullName -Force; Ok "Deleted $($h.FullName)" }
+        }
+        if (-not $dcHits) { Ok 'No stray ntds.dit / hive / zone-file copies found.' }
     }
 }
 
@@ -1550,6 +2672,7 @@ function Invoke-CIS {
     gpupdate /target:computer /force | Out-Null
     Warn 'Some CIS settings (LSA protection, SMB1 client driver) need a REBOOT to take effect.'
     Warn 'Left alone on purpose: renaming Administrator/Guest (the README may name them) and denying network logon to local admins (can break remote tools).'
+    Sync-DcGpos     # DC: user rights / security options a GPO would undo
 }
 
 function Invoke-Verify {
@@ -1566,6 +2689,10 @@ function Invoke-Verify {
     Chk 'Min password length >= 14'      { [int](Get-InfValue $L 'System Access' 'MinimumPasswordLength') -ge 14 }
     Chk 'Complexity on'                  { (Get-InfValue $L 'System Access' 'PasswordComplexity') -eq '1' }
     Chk 'Reversible encryption off'      { (Get-InfValue $L 'System Access' 'ClearTextPassword') -eq '0' }
+    Chk 'Audit: every subcategory Success and Failure' { @(auditpol /get /category:* | Where-Object { $_ -match '^\s{2}\S' -and $_ -notmatch 'Success and Failure' }).Count -eq 0 }
+    Chk 'Audit account logon events: Success and Failure (legacy)' { (Get-InfValue $L 'Event Audit' 'AuditAccountLogon') -eq '3' }
+    Chk 'Apache server signature off (if Apache)' { @(Get-ApacheConfs | Where-Object { -not (Test-ApacheSignatureOff $_) }).Count -eq 0 }
+    Chk 'Audit: force subcategory settings on (SCENoApplyLegacyAuditPolicy)' { (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa').SCENoApplyLegacyAuditPolicy -eq 1 }
     Chk 'Lockout threshold 5-50'         { $v = [int](Get-InfValue $L 'System Access' 'LockoutBadCount'); $v -ge 5 -and $v -le 50 }
     Chk 'Everyone not in network logon'  { (Get-InfValue $L 'Privilege Rights' 'SeNetworkLogonRight') -notmatch 'S-1-1-0' }
     Chk 'Firewall on (all profiles)'     { -not (Get-NetFirewallProfile | Where-Object { -not $_.Enabled }) }
@@ -1575,7 +2702,22 @@ function Invoke-Verify {
     Chk 'No anonymous SAM enumeration'   { (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa').RestrictAnonymousSAM -eq 1 }
     Chk 'No Defender .exe exclusion'     { -not ((Get-MpPreference).ExclusionExtension -contains 'exe') }
     Chk 'Defender real-time on'          { -not (Get-MpPreference).DisableRealtimeMonitoring }
-    Chk 'Guest disabled'                 { -not (Get-LocalUser Guest).Enabled }
+    if ($script:IsDC) {
+        Chk 'Domain Guest disabled'      { -not (Get-ADUser Guest).Enabled }
+        Chk 'Domain min password length >= 14' { (Get-ADDefaultDomainPasswordPolicy).MinPasswordLength -ge 14 }
+        Chk 'Domain password complexity on'    { (Get-ADDefaultDomainPasswordPolicy).ComplexityEnabled }
+        Chk 'Domain lockout threshold 5'       { (Get-ADDefaultDomainPasswordPolicy).LockoutThreshold -eq 5 }
+        foreach ($z in $script:ReadmeZones) { $zn = $z; Chk "DNS zone $zn allows NO zone transfers" { "$((Get-DnsServerZone -Name $zn).SecureSecondaries)" -eq 'NoTransfer' } }
+        Chk 'No DNS zone allows transfers' { -not (Get-DnsServerZone | Where-Object { $_.ZoneType -eq 'Primary' -and -not $_.IsAutoCreated -and "$($_.SecureSecondaries)" -ne 'NoTransfer' }) }
+        foreach ($s in $script:CriticalServices.Keys) { $sn = $s; Chk "Service $sn running (Automatic)" { $x = Get-Service $sn -ErrorAction SilentlyContinue; -not $x -or ($x.Status -eq 'Running' -and $x.StartType -eq 'Automatic') } }
+        Chk 'No user with password-not-required flag' { -not (Get-ADUser -LDAPFilter '(userAccountControl:1.2.840.113556.1.4.803:=32)' | Where-Object SamAccountName -ne 'Guest') }
+        Chk 'No user without Kerberos pre-auth'       { -not (Get-ADUser -LDAPFilter '(userAccountControl:1.2.840.113556.1.4.803:=4194304)') }
+    } else {
+        Chk 'Guest disabled'             { -not (Get-LocalUser Guest).Enabled }
+    }
+    Chk 'Chrome is the default browser (policy)' { (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System').DefaultAssociationsConfiguration }
+    Chk 'Wireshark still installed'      { Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -match '^Wireshark' }
+    Chk 'Action Center not disabled'     { -not (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer' -ErrorAction SilentlyContinue).DisableNotificationCenter }
     Chk 'Simple TCP/IP disabled/absent'  { $s = Get-Service simptcp -ErrorAction SilentlyContinue; -not $s -or $s.StartType -eq 'Disabled' }
     Chk 'Remote Registry disabled'       { (Get-Service RemoteRegistry).StartType -eq 'Disabled' }
     Chk 'Windows Update auto (AUOptions 4)' { (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU').AUOptions -eq 4 }
@@ -1600,7 +2742,8 @@ function Invoke-Verify {
     Chk 'Screen saver lock (password, 15 min)' { (Get-ItemProperty 'HKCU:\Software\Policies\Microsoft\Windows\Control Panel\Desktop').ScreenSaverIsSecure -eq '1' }
     Chk 'No USERS$ share'                { -not (Get-SmbShare -Name 'USERS$' -ErrorAction SilentlyContinue) }
     Chk 'No listener named nc/bd/mfc/tini' { -not (Get-NetTCPConnection -State Listen | ForEach-Object { (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName } | Where-Object { $_ -match '^(nc|nc64|ncat|netcat|bd|mfc|tini)$' }) }
-    $adminShort = @(Get-GroupMemberNames 'Administrators' | ForEach-Object { ($_ -split '\\')[-1] })
+    if ($script:IsDC) { $adminShort = @(Get-ADGroupMember 'Administrators' -Recursive -ErrorAction SilentlyContinue | ForEach-Object SamAccountName) }   # Domain Admins are nested
+    else { $adminShort = @(Get-GroupMemberNames 'Administrators' | ForEach-Object { ($_ -split '\\')[-1] }) }
     foreach ($a in $script:AuthAdmins) { $n = $a; Chk "$n is an administrator" { $adminShort -contains $n } }
     foreach ($u in $script:AuthUsers)  { $n = $u; Chk "$n is NOT an administrator" { $adminShort -notcontains $n } }
     Write-Host "`n--- Results by scoring category ---" -ForegroundColor Cyan
@@ -1614,16 +2757,24 @@ function Invoke-Verify {
 }
 
 function Invoke-All {
+    Invoke-Lockdown
     Invoke-Users; Invoke-Groups; Invoke-Passwords; Invoke-AccountPolicy; Invoke-LocalPolicy
-    Invoke-Defense; Invoke-RDP; Invoke-CIS; Invoke-PermissionAudit; Invoke-Shares; Invoke-Services; Invoke-Backdoors; Invoke-MalwareExtras; Invoke-Browsers; Invoke-Software
+    Invoke-Defense; Invoke-RDP; Invoke-CIS; Invoke-PermissionAudit; Invoke-Shares; Invoke-Services
+    if ($script:IsDC) { Invoke-DNS }
+    Invoke-Backdoors; Invoke-MalwareExtras; Invoke-Browsers; Invoke-Software
     Invoke-Files; Invoke-Updates; Invoke-Verify
 }
 
 # ------------------------------------------------------------ start
 Clear-Host
+# FIRST: read-only check for anything that would stop the script from changing the system (locked GPOs, Deny
+# entries on AD objects / registry / services / files, missing privileges, GPOs that undo audit policy).
+# It lists them under "CHANGE THESE FIRST" and asks before unlocking anything.
+Invoke-Lockdown -Startup
+Write-Host ''
 Write-Host 'CRITICAL: Read the README and answer ALL forensics questions FIRST.' -ForegroundColor Red
 Write-Host 'Note the authorized users/admins, required groups, shares (e.g. AFA), services (RDP!) and software.'
-if ($script:IsDC) { Warn 'This server is a DOMAIN CONTROLLER - user/group steps will point you to AD tools.' }
+if ($script:IsDC) { Warn 'This server is a DOMAIN CONTROLLER - users, groups, passwords and password policy are done in Active Directory; run 21 for DNS zone transfers.' }
 while ($true) {
     $a = Read-Host 'Have you completed ALL forensics questions? (yes / no / helper)'
     if ($a -match '^(y|yes)$') { break }
@@ -1644,6 +2795,8 @@ while ($true) {
    8) Shares (review / remove)              16) Create a required share
   18) Browsers + LibreOffice security       17) CIS benchmark extras (L1)
   20) File permission audit (OS perms)      19) Extra malware checks (web shells, hosts, WMI, sethc, Defender)
+  21) DNS server (zone transfers OFF, secure updates, contractor leftovers)
+  22) Lockdown check: what blocks changes (GPOs, Deny entries, audit policy) + unlock
    A) Run everything in recommended order    Q) Quit
 '@
     switch ((Read-Host 'Choice').ToLower()) {
@@ -1654,6 +2807,8 @@ while ($true) {
         '13' { Invoke-Updates }      '14' { Invoke-Verify }      '15' { Invoke-Forensics }
         '16' { New-RequiredShare }   '17' { Invoke-CIS }
         '18' { Invoke-Browsers }     '19' { Invoke-MalwareExtras }   '20' { Invoke-PermissionAudit }
+        '21' { Invoke-DNS }
+        '22' { Invoke-Lockdown }
         'a'  { Invoke-All }
         'q'  { Stop-Transcript | Out-Null; Write-Host "Done. Logs in $LogDir"; exit 0 }
         default { Write-Host 'Unknown choice.' }

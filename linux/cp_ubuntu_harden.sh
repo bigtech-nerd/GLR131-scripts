@@ -245,7 +245,7 @@ vsftpd_ok() { systemctl restart vsftpd >/dev/null 2>&1; sleep 1; systemctl is-ac
 set_eq() { # set_eq file key value   ("key=value" style files such as vsftpd.conf; replaces every old copy of the key)
     local f="$1" k="$2" v="$3"
     [[ -f "$f" ]] || touch "$f"
-    sed -i -E "/^[[:space:]]*#?[[:space:]]*$k[[:space:]]*=/d" "$f"
+    sed -i -E "/^[[:space:]]*#?[[:space:]]*${k}[[:space:]]*=/d" "$f"
     echo "$k=$v" >> "$f"
 }
 
@@ -1252,9 +1252,9 @@ EOF
         postconf -e 'smtpd_banner = $myhostname ESMTP' 'disable_vrfy_command = yes' 'smtpd_helo_required = yes' \
                     'smtpd_relay_restrictions = permit_mynetworks permit_sasl_authenticated defer_unauth_destination' \
                     'smtpd_tls_security_level = may' 'smtp_tls_security_level = may' 2>/dev/null
-        if postconf -h mynetworks 2>/dev/null | grep -qE '0\.0\.0\.0/0|::/0'; then
-            printWarning "Postfix mynetworks allows the whole internet (open relay):"; postconf -h mynetworks
-            yesno "Set mynetworks to localhost only?" && postconf -e 'mynetworks = 127.0.0.0/8 [::1]/128'
+        if postfix_trusts_all; then
+            printWarning "Postfix trusts far too many addresses (mynetworks / mynetworks_style - open relay):"; postconf -h mynetworks
+            yesno "Set mynetworks to localhost only?" && postconf -e 'mynetworks = 127.0.0.0/8 [::1]/128' 'mynetworks_style = host'
         fi
         postfix check 2>/dev/null && systemctl reload postfix 2>/dev/null
         printStatus "Postfix (kept): no open relay, VRFY off, HELO required, banner hides the version."
@@ -1309,7 +1309,7 @@ sec_prohibited_software() {
           'pdfcrack' 'pyrit' 'rarcrack' 'sipcrack' 'irpas' 'logkeys' 'nmap' 'zenmap' 'tshark' 'ettercap*'
           'dsniff' 'nikto' 'sqlmap' 'netcat*' 'ncat' 'socat' 'doona' 'xprobe' 'telnet' 'telnetd'
           'rsh-server' 'rsh-client' 'kismet*' 'medusa' 'ncrack' 'hashcat*' 'crack' 'crack-common'
-          'freeciv*' 'minetest*' 'aisleriot*' 'zeitgeist*' 'pnetcat' 'gnome-mahjongg' 'gnome-mines' 'gnome-sudoku' 'gnome-nibbles'
+          'freeciv*' 'minetest*' 'manaplus*' 'aisleriot*' 'zeitgeist*' 'pnetcat' 'gnome-mahjongg' 'gnome-mines' 'gnome-sudoku' 'gnome-nibbles'
           'quadrapassel' 'transmission*' 'deluge*' 'tightvncserver' 'vnc4server' 'x11vnc'
           'amule*' 'qbittorrent*' 'ktorrent' 'frostwire' 'vuze' 'nicotine' 'gtk-gnutella' 'p0f' 'yersinia'
           'macchanger' 'netdiscover' 'fern-wifi-cracker' 'reaver' 'bully' 'wifite' 'mdk3' 'mdk4' 'cowpatty'
@@ -1646,6 +1646,7 @@ autorun-never=true
 [org/mate/screensaver]
 lock-enabled=true
 idle-activation-enabled=true
+lock-delay=0
 
 [org/mate/session]
 idle-delay=5
@@ -1666,6 +1667,9 @@ EOF
 /org/cinnamon/desktop/media-handling/automount
 /org/cinnamon/desktop/media-handling/autorun-never
 /org/mate/screensaver/lock-enabled
+/org/mate/screensaver/idle-activation-enabled
+/org/mate/screensaver/lock-delay
+/org/mate/session/idle-delay
 /org/mate/desktop/media-handling/automount
 EOF
     # CIS 1.8: GDM login banner and no user list (only when GDM is the display manager)
@@ -1675,6 +1679,13 @@ EOF
         printf "[org/gnome/login-screen]\nbanner-message-enable=true\nbanner-message-text='Authorized use only. Activity may be monitored.'\ndisable-user-list=true\n" > /etc/dconf/db/gdm.d/01-cis-banner
     fi
     dconf update && printStatus "Cinnamon/MATE/GNOME: screen lock after 5 min, automount/autorun off (locked)."
+    # umask 027 (set by this script) makes the compiled databases root-only: users then get none of these settings
+    fix_dconf_perms
+    local u
+    for u in $(humanUsers); do
+        sudo -u "$u" dbus-launch gsettings set org.mate.screensaver lock-enabled true >/dev/null 2>&1
+        sudo -u "$u" dbus-launch gsettings set org.cinnamon.desktop.screensaver lock-enabled true >/dev/null 2>&1
+    done
 }
 
 sec_inventory() {
@@ -1966,6 +1977,16 @@ sec_verify() {
     chk "Zangband removed"                   "! dpkg -l 'zangband*' 2>/dev/null | grep -q '^ii'"
     chk "No non-package MP3 files anywhere"  "[[ -z \$(media_unowned mp3) ]]"
     chk "AisleRiot removed"                  "! dpkg -l 'aisleriot*' 2>/dev/null | grep -q '^ii'"
+    chk "ManaPlus game removed"               "! dpkg -l 'manaplus*' 2>/dev/null | grep -q '^ii'"
+    chk "No packages from the games section"  "[[ -z \$(dpkg-query -W -f='\${Section} \${Status}\\n' 2>/dev/null | awk '\$1 ~ /games\$/ && \$NF==\"installed\"') ]]"
+    chk "XDMCP remote login screen disabled"  "! xdmcp_on"
+    chk "Screen-lock settings readable by users (dconf)" "! find /etc/dconf -type f ! -perm -004 2>/dev/null | grep -q ."
+    chk "Bluetooth disabled/removed"          "! systemctl is-active --quiet bluetooth"
+    chk "Kernel meta-package installed (kernel updates)" "kernel_meta_ok"
+    chk "Postfix trusts only local addresses (if installed)" "! postfix_trusts_all"
+    chk "Newest installed kernel is the one booted (updates: reboot)" "[[ \$(installed_kernels | tail -1 | awk '{print \$2}') == linux-image-\$(uname -r)* ]]"
+    chk "No old PAM copies with nullok in /etc/pam.d" "! grep -ls nullok /etc/pam.d/*.pam-old /etc/pam.d/*.bak /etc/pam.d/*.orig 2>/dev/null | grep -q ."
+    chk "No extra ACL on /etc/shadow"         "! ls -l /etc/shadow | awk '{exit !(\$1 ~ /\\+\$/)}'"
     chk "Auto-upgrade config present"        "grep -q 'Unattended-Upgrade \"1\"' /etc/apt/apt.conf.d/20auto-upgrades"
     chk "Password history (remember=5)"      "grep -q 'remember=5' /etc/pam.d/common-password"
     chk "Account lockout (pam_faillock)"     "grep -q pam_faillock /etc/pam.d/common-auth"
@@ -2182,6 +2203,486 @@ EOF
     fi
 }
 
+# ---------------------------------------------------------------- 12/12/2026 state round lessons (menu 25)
+# True when Postfix trusts (relays for) far too many addresses: any mynetworks entry wider than /8 (IPv4) or /16 (IPv6),
+# including entries read from a lookup table or file, or no explicit mynetworks with mynetworks_style = class.
+# Scored on the AFA relay: "Postfix no longer trusts all network addresses".
+postfix_trusts_all() {
+    command -v postconf >/dev/null 2>&1 || return 1
+    local v e f list=""
+    v=$(postconf -h mynetworks 2>/dev/null | tr ',' ' ')
+    for e in $v; do
+        case "$e" in
+            *:/*|/*) f="/${e#*:/}"; [[ -f "$f" ]] && list+=" $(grep -vE '^[[:space:]]*(#|$)' "$f" | awk '{print $1}' | tr '\n' ' ')" ;;
+            *) list+=" $e" ;;
+        esac
+    done
+    if [[ -z "$(postconf -n mynetworks 2>/dev/null)" ]] && [[ "$(postconf -h mynetworks_style 2>/dev/null)" == class ]]; then return 0; fi
+    printf '%s\n' $list | awk '{ e = $0; gsub(/[][]/, "", e); if (e ~ /^!/) next
+        n = split(e, p, "/"); if (n < 2) { if (e == "0.0.0.0" || e == "::") bad = 1; next }
+        pre = p[2]
+        if (pre !~ /^[0-9]+$/) { if (pre == "0.0.0.0" || pre ~ /^(128|192|224|240|248|252|254)\.0\.0\.0$/) bad = 1; next }
+        if (p[1] ~ /:/) { if (pre + 0 < 16) bad = 1 } else if (pre + 0 < 8) bad = 1 }
+        END { exit bad ? 0 : 1 }'
+}
+
+# Everything here was found by hand during the round, after the main menus had run. Every change asks first.
+
+# umask 027 (set by this script) makes "dconf update" write root-only databases: users then silently get NONE of the
+# screen-lock / login-screen settings. Call after every dconf update.
+fix_dconf_perms() {
+    [[ -d /etc/dconf ]] || return 0
+    find /etc/dconf -type d -exec chmod 755 {} + 2>/dev/null
+    find /etc/dconf -type f -exec chmod 644 {} + 2>/dev/null
+}
+
+unkeep() { # unkeep pkg : drop a package from the never-purge list (the user just chose to remove it)
+    local p keep=()
+    for p in "${KEEP_PKGS[@]}"; do [[ "$p" == "$1" ]] || keep+=("$p"); done
+    KEEP_PKGS=("${keep[@]}")
+}
+
+# True when XDMCP (remote login to the login screen, UDP 177, plain text) is switched on anywhere.
+xdmcp_on() {
+    local f
+    for f in /etc/gdm3/daemon.conf /etc/gdm3/custom.conf /etc/gdm/custom.conf; do
+        [[ -f "$f" ]] && awk '{l=tolower($0)} l ~ /^\[xdmcp\]/{s=1;next} l ~ /^\[/{s=0} s && l ~ /^[[:space:]]*enable[[:space:]]*=[[:space:]]*(true|1|yes)/{f=1} END{exit !f}' "$f" && return 0
+    done
+    for f in /etc/lightdm/lightdm.conf /etc/lightdm/lightdm.conf.d/*.conf /usr/share/lightdm/lightdm.conf.d/*.conf /etc/xdg/lightdm/lightdm.conf.d/*.conf; do
+        [[ -f "$f" ]] && awk '{l=tolower($0)} l ~ /^\[xdmcpserver\]/{s=1;next} l ~ /^\[/{s=0} s && l ~ /^[[:space:]]*enabled[[:space:]]*=[[:space:]]*(true|1|yes)/{f=1} END{exit !f}' "$f" && return 0
+    done
+    ss -ulpn 2>/dev/null | grep -q ':177 '
+}
+
+xdmcp_off() {
+    local f
+    for f in /etc/gdm3/daemon.conf /etc/gdm3/custom.conf /etc/gdm/custom.conf; do
+        [[ -f "$f" ]] || continue
+        backup_file "$f"
+        grep -qi '^\[xdmcp\]' "$f" || printf '\n[xdmcp]\n' >> "$f"
+        sed -i '/^\[[Xx][Dd][Mm][Cc][Pp]\]/,/^\[/{/^[[:space:]]*#*[[:space:]]*[Ee]nable[[:space:]]*=/d}' "$f"
+        sed -i '/^\[[Xx][Dd][Mm][Cc][Pp]\]/a Enable=false' "$f"
+    done
+    # LightDM reads /usr/share/.../conf.d, then /etc/lightdm/lightdm.conf.d, then /etc/lightdm/lightdm.conf (last wins)
+    for f in /etc/lightdm/lightdm.conf /etc/lightdm/lightdm.conf.d/*.conf /usr/share/lightdm/lightdm.conf.d/*.conf /etc/xdg/lightdm/lightdm.conf.d/*.conf; do
+        [[ -f "$f" ]] || continue
+        grep -qi '^\[XDMCPServer\]' "$f" || continue
+        backup_file "$f"
+        sed -i '/^\[[Xx][Dd][Mm][Cc][Pp][Ss]erver\]/,/^\[/{s/^[[:space:]]*#*[[:space:]]*enabled[[:space:]]*=.*/enabled=false/I}' "$f"
+    done
+    if [[ -d /etc/lightdm ]]; then
+        f=/etc/lightdm/lightdm.conf; [[ -f "$f" ]] || touch "$f"
+        grep -qi '^\[XDMCPServer\]' "$f" || printf '\n[XDMCPServer]\nenabled=false\n' >> "$f"
+        grep -A3 -i '^\[XDMCPServer\]' "$f" | grep -qi '^enabled=false' || sed -i '/^\[[Xx][Dd][Mm][Cc][Pp][Ss]erver\]/a enabled=false' "$f"
+    fi
+}
+
+# Newest installed kernel image (by version) and the kernel meta-package that keeps it updated.
+kernel_meta_ok() {
+    local m
+    for m in linux-image-amd64 linux-image-686-pae linux-image-arm64 linux-generic linux-image-generic \
+             linux-generic-hwe-22.04 linux-image-generic-hwe-22.04 linux-generic-hwe-24.04 linux-image-generic-hwe-24.04 \
+             linux-virtual linux-image-virtual; do
+        isInstalled "$m" && return 0
+    done
+    return 1
+}
+kernel_meta_name() {
+    if grep -qi '^ID=debian' /etc/os-release 2>/dev/null; then
+        case "$(dpkg --print-architecture 2>/dev/null)" in arm64) echo linux-image-arm64 ;; i386) echo linux-image-686-pae ;; *) echo linux-image-amd64 ;; esac
+    else echo linux-generic; fi
+}
+installed_kernels() { # one "version package" per line, oldest first
+    dpkg-query -W -f='${Package} ${Version} ${Status}\n' 'linux-image-[0-9]*' 2>/dev/null |
+        awk '$NF=="installed"{print $2, $1}' | sort -V
+}
+
+sec_round_extras() {
+    printSection "12/12 ROUND LESSONS (extra checks found by hand during the state round)"
+    local f p u g n line found=() today
+    today=$(date +%F)
+
+    # 1. XDMCP: GDM/LightDM remote login screen over plain text. SCORED on the AFA Debian image ("Enable = true" planted).
+    if xdmcp_on; then
+        printWarning "XDMCP (remote login to the login screen, UDP 177, passwords in plain text) is ON."
+        grep -rn -i -A2 '^\[xdmcp' /etc/gdm3 /etc/gdm /etc/lightdm /usr/share/lightdm/lightdm.conf.d 2>/dev/null | grep -i 'enable'
+        if yesno "Turn XDMCP off in every GDM/LightDM config file?"; then
+            xdmcp_off
+            xdmcp_on && printError "XDMCP still looks on - check the files above by hand." || printStatus "XDMCP off. Port 177 closes after the display manager restarts (reboot or: systemctl restart display-manager - logs you out)."
+        fi
+    else printStatus "XDMCP is off."; fi
+
+    # 2. Desktop settings must be readable by users (umask 027 broke this; the MATE lock scored nothing until fixed)
+    if [[ -d /etc/dconf/db ]]; then
+        if find /etc/dconf -type f ! -perm -004 2>/dev/null | grep -q .; then
+            printWarning "Some dconf files are root-only (users get none of the screen-lock settings):"
+            find /etc/dconf -type f ! -perm -004 2>/dev/null
+            if yesno "Make /etc/dconf readable by everyone (dirs 755, files 644)?"; then
+                command -v dconf >/dev/null && dconf update 2>/dev/null
+                fix_dconf_perms; printStatus "dconf permissions fixed."
+            fi
+        else printStatus "dconf databases are readable by users."; fi
+    fi
+
+    # 3. Hardware/desktop services a server does not need. Disabling Bluetooth + ModemManager SCORED on Debian.
+    local wifi=0
+    ls -d /sys/class/net/*/wireless >/dev/null 2>&1 && wifi=1
+    nmcli -t -f TYPE device 2>/dev/null | grep -qx wifi && wifi=1
+    for line in "bluetooth|Bluetooth|bluetooth.service" "ModemManager|ModemManager (mobile-broadband modems)|ModemManager.service" \
+                "wpa_supplicant|wpa_supplicant (Wi-Fi logins)|wpa_supplicant.service" \
+                "avahi-daemon|Avahi (network discovery, UDP 5353)|avahi-daemon.service avahi-daemon.socket" \
+                "cups-browsed|cups-browsed (network printer discovery)|cups-browsed.service"; do
+        IFS='|' read -r p n u <<< "$line"
+        [[ "$p" == wpa_supplicant && $wifi -eq 1 ]] && { printStatus "wpa_supplicant kept (this machine has Wi-Fi)."; continue; }
+        [[ "$p" == cups-browsed && "${printYN:-}" == yes ]] && continue
+        systemctl is-enabled "${u%% *}" 2>/dev/null | grep -qE '^(enabled|static|indirect)' || systemctl is-active --quiet "${u%% *}" 2>/dev/null || continue
+        if yesno "$n is enabled. Is it NOT needed by the README (disable it)?"; then
+            for g in $u; do systemctl disable --now "$g" >/dev/null 2>&1; done
+            printStatus "$n stopped and disabled."
+        fi
+    done
+
+    # 4. Kernel: meta-package installed, newest kernel running, old kernels gone
+    local running newest kpkg kmeta
+    running="linux-image-$(uname -r)"
+    newest=$(installed_kernels | tail -1 | awk '{print $2}')
+    installed_kernels > "$LOG_DIR/kernels.log"
+    echo "Installed kernels (oldest first):"; sed 's/^/    /' "$LOG_DIR/kernels.log"; echo "Running: $(uname -r)"
+    if ! kernel_meta_ok; then
+        kmeta=$(kernel_meta_name)
+        printWarning "No kernel meta-package is installed, so the kernel never gets security updates."
+        if yesno "Install $kmeta (keeps the kernel updated)?"; then
+            aptq "$kmeta" && printStatus "Installed $kmeta - reboot to run the new kernel." || printError "Could not install $kmeta (no network?)."
+            newest=$(installed_kernels | tail -1 | awk '{print $2}')
+        fi
+    fi
+    local onNewest=1
+    if [[ -n "$newest" && "$newest" != "$running" && "$newest" != "${running}-unsigned" ]]; then
+        onNewest=0
+        printWarning "You are running an older kernel ($(uname -r)); $newest is installed. Reboot when convenient (some keys check the running kernel)."
+    fi
+    while read -r _ kpkg; do
+        [[ -z "$kpkg" || "$kpkg" == "$running" || "$kpkg" == "$newest" || "$kpkg" == "${running}-unsigned" ]] && continue
+        [[ $onNewest -eq 0 ]] && { printWarning "Old kernel $kpkg kept until you reboot into $newest."; continue; }
+        yesno "Old kernel $kpkg is installed (not running). Purge it?" && safe_purge "$kpkg"
+    done < "$LOG_DIR/kernels.log"
+    # [installed,local] = no longer in any repository (README: only official, current packages)
+    if command -v apt >/dev/null; then
+        aptUpdateOnce
+        apt list --installed 2>/dev/null | grep -E '\[installed,local\]' > "$LOG_DIR/local_packages.log"
+        if [[ -s "$LOG_DIR/local_packages.log" ]]; then
+            printWarning "Installed packages that are in NO configured repository (old, hand-installed or unofficial):"
+            sed 's/^/    /' "$LOG_DIR/local_packages.log" | head -40
+            echo "    (old kernels here go once you reboot into the new one; anything else: check where it came from)"
+        fi
+    fi
+
+    # 5. What the image creator installed. The creator WIPED /var/log/apt and dpkg.log on the AFA image, but the
+    #    per-package file lists in /var/lib/dpkg/info keep their dates.
+    local idate
+    idate=$(ls -1tr --time-style=+%F -l /var/lib/dpkg/info/*.list 2>/dev/null | awk 'NR==1{print $6}')
+    for f in /var/lib/dpkg/info/*.list; do
+        n=$(date -r "$f" +%F); [[ "$n" == "$today" || "$n" == "$idate" ]] && continue
+        p=$(basename "$f" .list); p=${p%%:*}
+        printf '%s %s - %s\n' "$n" "$p" "$(dpkg-query -W -f='${binary:Summary}' "$p" 2>/dev/null)"
+    done | sort > "$LOG_DIR/packages_by_date.log"
+    echo "Packages installed/changed after the OS install ($idate) and before today, by date:"
+    awk '{print $1}' "$LOG_DIR/packages_by_date.log" | uniq -c | sed 's/^/    /'
+    echo "    Full list: $LOG_DIR/packages_by_date.log  (the busiest non-update date is usually the image creator's day)"
+    local SUSPECT_RE='(manaplus|gnome-remote-desktop|rygel|gnome-user-share|vino|x11vnc|tigervnc|tightvnc|xrdp|remmina|realmd|sssd|adcli|winbind|nis |nslcd|teamviewer|anydesk|rustdesk|freerdp|pocl|hashcat|john|aircrack|nmap|zenmap|ettercap|wireshark|tshark|tcpdump|netcat|ncat|socat|nikto|sqlmap|hydra|medusa|ophcrack|kismet|dsniff|macchanger|deluge|transmission|qbittorrent|ktorrent|frostwire|vuze|amule|game|freeciv|minetest|supertux|wesnoth|0ad|openarena|nexuiz|xonotic)'
+    grep -iE "^[0-9-]+ [^ ]*$SUSPECT_RE" "$LOG_DIR/packages_by_date.log" > "$LOG_DIR/packages_suspect.log"
+    if [[ -s "$LOG_DIR/packages_suspect.log" ]]; then
+        printWarning "Packages the image creator added that look unwanted:"
+        while read -r n p _; do
+            isInstalled "$p" || continue
+            yesno "  $p ($(dpkg-query -W -f='${binary:Summary}' "$p" 2>/dev/null)) - NOT required by the README, purge it?" && { unkeep "$p"; safe_purge "$p"; }
+        done < "$LOG_DIR/packages_suspect.log"
+    fi
+    # Games by Debian section (ManaPlus was missed by every name list and SCORED)
+    dpkg-query -W -f='${Package} ${Section} ${Status}\n' 2>/dev/null | awk '$NF=="installed" && $2 ~ /games$/ {print $1}' |
+        grep -vE '^(gnome-games-app|hunspell|.*-data$)' > "$LOG_DIR/games_section.log"
+    if [[ -s "$LOG_DIR/games_section.log" ]]; then
+        printWarning "Installed packages in the 'games' section:"
+        while read -r p; do
+            yesno "  Purge game $p ($(dpkg-query -W -f='${binary:Summary}' "$p" 2>/dev/null))?" && { safe_purge "$p" "$p-data"; }
+        done < "$LOG_DIR/games_section.log"
+    else printStatus "No packages from the games section."; fi
+    for f in /usr/games/* /usr/local/games/* /home/*/Desktop/*.desktop /usr/share/applications/*.desktop; do
+        [[ -e "$f" ]] || continue
+        case "$f" in */applications/*) grep -qiE '^Categories=.*Game' "$f" 2>/dev/null || continue ;; */Desktop/*) grep -qiE '^Categories=.*Game|^Exec=.*/usr/games' "$f" 2>/dev/null || continue ;; esac
+        pkgOwned "$f" && continue
+        yesno "Game file/launcher not owned by any package: $f - delete it?" && rm -f -- "$f" && printStatus "Deleted $f"
+    done
+
+    # 6. A second browser when the README names one default (Firefox ESR was still installed next to Chromium)
+    if [[ -n "${DEFAULT_BROWSER:-}" ]]; then
+        for p in firefox firefox-esr epiphany-browser falkon konqueror midori qutebrowser google-chrome-stable brave-browser opera-stable vivaldi-stable torbrowser-launcher chromium chromium-browser; do
+            [[ "$p" == "$DEFAULT_BROWSER"* || "$DEFAULT_BROWSER" == "$p"* ]] && continue
+            [[ "$p" == chromium-browser && "$DEFAULT_BROWSER" == chromium ]] && continue
+            isInstalled "$p" || continue
+            yesno "Second browser $p is installed but the README's browser is $DEFAULT_BROWSER. Purge $p? (no if the README lists it)" && { unkeep "$p"; safe_purge "$p"; }
+        done
+    fi
+
+    # 7. Hidden admins / duplicate accounts the group-member checks cannot see
+    awk -F: '$1!="root" && $3==0 {print "UID 0: " $1}' /etc/passwd > "$LOG_DIR/hidden_admins.log"
+    for g in root sudo adm wheel admin; do
+        n=$(getent group "$g" | cut -d: -f3); [[ -z "$n" ]] && continue
+        awk -F: -v gid="$n" -v g="$g" '$1!="root" && $4==gid {print "PRIMARY GROUP " g ": " $1}' /etc/passwd
+    done >> "$LOG_DIR/hidden_admins.log"
+    cut -d: -f3 /etc/passwd | sort | uniq -d | sed 's/^/DUPLICATE UID: /' >> "$LOG_DIR/hidden_admins.log"
+    cut -d: -f1 /etc/passwd | sort | uniq -d | sed 's/^/DUPLICATE USER NAME: /' >> "$LOG_DIR/hidden_admins.log"
+    cut -d: -f3 /etc/group | sort | uniq -d | sed 's/^/DUPLICATE GID: /' >> "$LOG_DIR/hidden_admins.log"
+    if [[ -s "$LOG_DIR/hidden_admins.log" ]]; then
+        printWarning "Hidden admin rights / duplicate IDs:"; sed 's/^/    /' "$LOG_DIR/hidden_admins.log"
+        grep '^PRIMARY GROUP' "$LOG_DIR/hidden_admins.log" | while read -r _ _ g u; do
+            g=${g%:}
+            [[ ${#authorizedAdmins[@]} -gt 0 ]] && inArray "$u" "${authorizedAdmins[@]}" && [[ "$g" != root ]] && continue
+            n=users; getent group "$u" >/dev/null && n="$u"
+            yesno "  $u's main group is $g (admin rights without being listed). Change it to $n?" && usermod -g "$n" "$u" && printStatus "$u main group -> $n"
+        done
+    else printStatus "No hidden admins by UID 0 / main group, no duplicate IDs."; fi
+
+    # 8. Extended ACLs on the account files (a "setfacl -m u:bob:r /etc/shadow" survives chmod 640)
+    found=()
+    for f in /etc/shadow /etc/gshadow /etc/passwd /etc/group /etc/sudoers /etc/sudoers.d /etc/crontab /etc/ssh/sshd_config /boot/grub/grub.cfg; do
+        [[ -e "$f" ]] || continue
+        ls -ld "$f" 2>/dev/null | awk '{exit !($1 ~ /\+$/)}' && found+=("$f")
+    done
+    if [[ ${#found[@]} -gt 0 ]]; then
+        printWarning "Extended ACLs (extra users/groups can read or write these):"
+        for f in "${found[@]}"; do echo "  $f"; getfacl -p --skip-base "$f" 2>/dev/null | grep -vE '^#|^$' | sed 's/^/      /'; done
+        if yesno "Strip the extra ACL entries (setfacl -b)?"; then
+            command -v setfacl >/dev/null || aptq acl
+            for f in "${found[@]}"; do setfacl -b "$f" 2>/dev/null && printStatus "ACL removed: $f"; done
+        fi
+    else printStatus "No extra ACLs on the account files."; fi
+
+    # 9. PAM: leftover copies (common-auth.pam-old still had nullok), explicit lockout/complexity on the PAM lines
+    found=()
+    for f in /etc/pam.d/*; do
+        case "$f" in *.pam-old|*.bak|*.orig|*.old|*~|*.dpkg-old|*.dpkg-dist|*.save|*.ucf-*) found+=("$f") ;; esac
+    done
+    if [[ ${#found[@]} -gt 0 ]]; then
+        printWarning "Old copies in /etc/pam.d (scanners read them; some still say nullok):"; printf '    %s\n' "${found[@]}"
+        if yesno "Move them to $BACKUP_DIR/pam.d-old/?"; then
+            mkdir -p "$BACKUP_DIR/pam.d-old"; for f in "${found[@]}"; do mv -f -- "$f" "$BACKUP_DIR/pam.d-old/" && printStatus "Moved $f"; done
+        fi
+    fi
+    if grep -qE '^[[:space:]]*auth[[:space:]].*pam_faillock\.so[[:space:]]+(preauth|authfail)' /etc/pam.d/common-auth 2>/dev/null &&
+       ! grep -E 'pam_faillock\.so[[:space:]]+(preauth|authfail)' /etc/pam.d/common-auth | grep -q 'deny='; then
+        if yesno "Also put deny=5 unlock_time=1800 fail_interval=900 on the pam_faillock lines (some keys read only common-auth)?"; then
+            backup_file /etc/pam.d/common-auth
+            sed -i -E '/pam_faillock\.so[[:space:]]+(preauth|authfail)/ { /deny=/! s/$/ deny=5 unlock_time=1800 fail_interval=900/ }' /etc/pam.d/common-auth
+            printStatus "Lockout values on the PAM lines. Test sudo in a NEW terminal before closing this one."
+        fi
+    fi
+    if grep -qE '^[[:space:]]*password[[:space:]].*pam_pwquality\.so' /etc/pam.d/common-password 2>/dev/null &&
+       ! grep -E 'pam_pwquality\.so' /etc/pam.d/common-password | grep -q 'ucredit'; then
+        if yesno "Put the complexity rules (ucredit/lcredit/dcredit/ocredit=-1 difok=3 reject_username) on the pam_pwquality line too?"; then
+            backup_file /etc/pam.d/common-password
+            sed -i -E '/pam_pwquality\.so/ { s/ (ucredit|lcredit|dcredit|ocredit|difok|reject_username)=?[^ ]*//g; s/$/ ucredit=-1 lcredit=-1 dcredit=-1 ocredit=-1 difok=3 reject_username/ }' /etc/pam.d/common-password
+            printStatus "Complexity on the pam_pwquality line."
+        fi
+    fi
+    grep -qE '^[[:space:]]*PASS_MIN_LEN' /etc/login.defs || { set_login_defs PASS_MIN_LEN 14; printStatus "login.defs: PASS_MIN_LEN 14 (some keys read it)."; }
+    if grep -qE '^[[:space:]]*auth[[:space:]]+sufficient[[:space:]]+pam_(permit|rootok)\.so' /etc/pam.d/common-auth 2>/dev/null; then
+        printError "common-auth has 'auth sufficient pam_permit/pam_rootok' - ANY password works. Fix by hand: grep -n sufficient /etc/pam.d/common-auth"
+    fi
+    grep -q 'pam_deny\.so' /etc/pam.d/common-auth 2>/dev/null || printError "common-auth has no pam_deny line - wrong passwords may be accepted."
+
+    # 10. Postfix (when installed): TLS-only logins SCORED on the AFA mail relay; plus hidden mail copies
+    if command -v postconf >/dev/null 2>&1; then
+        echo "Postfix settings that matter:"
+        postconf smtpd_tls_auth_only smtpd_use_tls smtpd_tls_security_level broken_sasl_auth_clients smtpd_sasl_auth_enable \
+            disable_vrfy_command smtpd_helo_required smtpd_banner mynetworks relayhost smtpd_relay_restrictions \
+            always_bcc sender_bcc_maps recipient_bcc_maps content_filter 2>/dev/null | sed 's/^/    /'
+        local leak; leak=$(postconf -n 2>/dev/null | grep -E '^(always_bcc|sender_bcc_maps|recipient_bcc_maps)[[:space:]]*=[[:space:]]*[^[:space:]]')
+        [[ -n "$leak" ]] && printWarning "Every message is silently copied: $leak"
+        postfix_trusts_all && printError "Postfix trusts far too many addresses (mynetworks: $(postconf -h mynetworks)) - open relay."
+        [[ -n "$(postconf -h relayhost 2>/dev/null)" ]] && printWarning "relayhost = $(postconf -h relayhost) - check the README allows relaying through it."
+        if yesno "Harden Postfix (TLS-only logins, no VRFY, plain banner, reject relaying, remove hidden BCC copies; it keeps running)?"; then
+            local mc=/etc/postfix/main.cf cert
+            backup_file "$mc"; cp -a "$mc" "$BACKUP_DIR/main.cf.round_extras"
+            postconf -e 'disable_vrfy_command = yes' 'smtpd_helo_required = yes' 'smtpd_banner = $myhostname ESMTP' \
+                'broken_sasl_auth_clients = no' 'smtpd_sasl_security_options = noanonymous' \
+                'smtpd_relay_restrictions = permit_mynetworks permit_sasl_authenticated reject_unauth_destination' \
+                'smtpd_tls_protocols = !SSLv2, !SSLv3, !TLSv1, !TLSv1.1' 'smtpd_tls_mandatory_protocols = !SSLv2, !SSLv3, !TLSv1, !TLSv1.1'
+            postfix_trusts_all && postconf -e 'mynetworks = 127.0.0.0/8 [::ffff:127.0.0.0]/104 [::1]/128' 'mynetworks_style = host'
+            [[ -n "$leak" ]] && postconf -X always_bcc sender_bcc_maps recipient_bcc_maps
+            cert=$(postconf -h smtpd_tls_cert_file 2>/dev/null)
+            if [[ -n "$cert" && -r "$cert" ]]; then
+                postconf -e 'smtpd_tls_security_level = may' 'smtpd_use_tls = yes' 'smtpd_tls_auth_only = yes'
+            else
+                printWarning "No TLS certificate (smtpd_tls_cert_file) - TLS-only logins skipped (Debian: apt install ssl-cert, then re-run)."
+            fi
+            if postfix check >/dev/null 2>&1; then
+                postfix reload >/dev/null 2>&1 || systemctl reload postfix >/dev/null 2>&1
+                printStatus "Postfix hardened (postfix check passed)."
+            else
+                cp -a "$BACKUP_DIR/main.cf.round_extras" "$mc"; postfix reload >/dev/null 2>&1
+                printError "postfix check failed - main.cf restored. Run: postfix check"
+            fi
+            postfix status >/dev/null 2>&1 || systemctl start postfix >/dev/null 2>&1
+            postfix status >/dev/null 2>&1 && printStatus "Postfix is running." || printError "Postfix is NOT running - fix this first (critical service)."
+        fi
+    fi
+
+    # 11. Chromium: start-up flags and forced extensions the policy checks never see
+    found=()
+    for f in /etc/chromium.d/* /etc/chromium/default /etc/chromium-browser/default /etc/default/chromium*; do
+        [[ -f "$f" ]] || continue
+        grep -qE -- '--(no-sandbox|disable-web-security|remote-debugging-(port|address)|disable-extensions-file-access-check|ignore-certificate-errors|allow-running-insecure-content|disable-site-isolation|user-data-dir=/tmp)' "$f" && found+=("$f")
+    done
+    if [[ ${#found[@]} -gt 0 ]]; then
+        printWarning "Chromium start-up flags that switch security off:"
+        for f in "${found[@]}"; do grep -nE -- '--(no-sandbox|disable-web-security|remote-debugging|disable-extensions-file|ignore-certificate|allow-running-insecure|disable-site-isolation|user-data-dir=/tmp)' "$f" | sed "s|^|    $f:|"; done
+        if yesno "Comment those lines out?"; then
+            for f in "${found[@]}"; do backup_file "$f"
+                sed -i -E '/--(no-sandbox|disable-web-security|remote-debugging-(port|address)|disable-extensions-file-access-check|ignore-certificate-errors|allow-running-insecure-content|disable-site-isolation|user-data-dir=\/tmp)/ s/^/# CP disabled: /' "$f"
+            done; printStatus "Unsafe Chromium flags disabled."
+        fi
+    fi
+    for f in /usr/share/chromium/extensions /usr/share/chromium-browser/extensions /usr/share/google-chrome/extensions /opt/google/chrome/extensions; do
+        [[ -d "$f" ]] && ls -A "$f" 2>/dev/null | grep -q . && printWarning "Extensions forced on every user: $f -> $(ls -A "$f" | tr '\n' ' ')"
+    done
+    grep -rlE 'ExtensionInstallForcelist|ExtensionInstallSources' /etc/chromium/policies /etc/opt/chrome/policies /etc/chromium-browser/policies 2>/dev/null |
+        while read -r f; do printWarning "Policy forces extensions: $f"; done
+    for f in /etc/chromium/native-messaging-hosts/*.json /etc/opt/chrome/native-messaging-hosts/*.json; do
+        [[ -f "$f" ]] || continue
+        pkgOwned "$f" || printWarning "Native-messaging host not from a package (an extension can run this program): $f -> $(grep -o '"path"[^,]*' "$f")"
+    done
+
+    # 12. Centralised login / management ("no centralized maintenance or polling tools"): realmd was installed on the AFA image
+    for p in realmd sssd sssd-common adcli winbind libnss-winbind nslcd libnss-ldap libpam-ldap nis libnss-nis ypbind-mt; do
+        isInstalled "$p" || continue
+        yesno "Directory/centralised-login package $p is installed. Is it NOT required by the README (purge it)?" && safe_purge "$p"
+    done
+    grep -E '^(passwd|group|shadow):' /etc/nsswitch.conf | grep -qE '\b(ldap|nis|sss|winbind)\b' &&
+        printWarning "nsswitch.conf sends logins to a network directory: $(grep -E '^(passwd|group|shadow):' /etc/nsswitch.conf | tr '\n' ' ')"
+
+    # 13. Disguised files in home folders (a .face/.txt that is really audio, video or an archive)
+    command -v file >/dev/null 2>&1 || aptq file
+    find /home /root -xdev -type f -size +0 ! -path '*/.cache/*' ! -path '*/.config/*' ! -path '*/.local/share/*' \
+        ! -path '*/.mozilla/*' ! -path "$BACKUP_DIR/*" ! -path "$LOG_DIR/*" 2>/dev/null | head -5000 |
+        while IFS= read -r f; do
+            n=$(file -b --mime-type -- "$f" 2>/dev/null)
+            case "$n" in
+                audio/*|video/*) [[ "${f,,}" =~ \.(mp3|ogg|wav|flac|m4a|aac|wma|mp4|mkv|avi|mov|webm|mpg|mpeg|oga|opus|3gp)$ ]] || echo "$n $f" ;;
+                application/zip|application/x-7z-compressed|application/x-rar*|application/x-tar|application/gzip|application/x-executable|application/x-sharedlib|application/x-pie-executable)
+                    [[ "${f,,}" =~ \.(zip|7z|rar|tar|gz|tgz|xz|jar|deb|so|bin|appimage|run)$ ]] || echo "$n $f" ;;
+            esac
+        done > "$LOG_DIR/disguised_files.log"
+    if [[ -s "$LOG_DIR/disguised_files.log" ]]; then
+        printWarning "Files whose content does not match their name:"; sed 's/^/    /' "$LOG_DIR/disguised_files.log"
+        while read -r n f; do
+            yesno "  Delete $f ($n)?" && rm -f -- "$f" && printStatus "Deleted $f"
+        done < "$LOG_DIR/disguised_files.log"
+    else printStatus "No disguised media/archives/programs in home folders."; fi
+
+    # 14. Review-only: config files the image creator edited (dpkg --verify, dated before today)
+    if command -v dpkg >/dev/null; then
+        dpkg --verify 2>/dev/null | awk '$2=="c"{print $NF}' | while read -r f; do
+            [[ -e "$f" ]] && n=$(date -r "$f" +%F 2>/dev/null) && [[ "$n" != "$today" ]] && echo "$n $f"
+        done | sort > "$LOG_DIR/creator_config_edits.log"
+        if [[ -s "$LOG_DIR/creator_config_edits.log" ]]; then
+            printWarning "Config files changed from the package default BEFORE today (image-creator edits - read each one):"
+            sed 's/^/    /' "$LOG_DIR/creator_config_edits.log"
+        fi
+    fi
+    [[ "$(getent shadow root | cut -d: -f2)" =~ ^[!*]*$ ]] && printWarning "root has NO real password (only a lock). Locked is fine for scoring checks seen so far; 'passwd root' then 'passwd -l root' if a key wants one."
+    grep -rliE 'password|passwd|ssn|credit card' /var/mail /var/spool/mail 2>/dev/null | sed 's/^/    mailbox with sensitive words: /'
+    # 15. Polling / remote-management agents under names the main list misses (README: "no centralized maintenance or polling tools")
+    local POLL_RE='^(check-mk-agent|checkmk-agent|ocsinventory-agent|fusioninventory-agent.*|glpi-agent.*|wazuh-agent|ossec-hids.*|osquery|mcollective.*|rundeck|nxlog.*|cacti|cacti-spine|teamviewer|anydesk|rustdesk|meshagent|tacticalagent|glances|filebeat|metricbeat|fluent-bit|datadog-agent|newrelic-infra|sensu.*|rudder-agent|nagios-nrpe-server|nagios4.*|icinga2.*|snmpd|zabbix-.*|munin.*|collectd.*|puppet.*|salt-.*|chef|cfengine3|webmin|cockpit.*|landscape-client|prometheus-node-exporter|telegraf|monit|netdata.*)$'
+    dpkg-query -W -f='${Package} ${Status}\n' 2>/dev/null | awk '$NF=="installed"{print $1}' | grep -E "$POLL_RE" > "$LOG_DIR/polling_agents.log"
+    if [[ -s "$LOG_DIR/polling_agents.log" ]]; then
+        printWarning "Monitoring / polling / remote-management agents installed:"
+        while read -r p; do
+            yesno "  $p ($(dpkg-query -W -f='${binary:Summary}' "$p" 2>/dev/null)) - README says no polling tools. Purge it?" || continue
+            systemctl disable --now "$p" >/dev/null 2>&1; unkeep "$p"; safe_purge "$p"
+        done < "$LOG_DIR/polling_agents.log"
+    else printStatus "No polling/monitoring agents (extended list)."; fi
+    for f in /opt/* /usr/local/bin/* /usr/local/sbin/*; do
+        [[ -e "$f" ]] || continue
+        case "$f" in /opt/Cyber"Patriot"*|/opt/ccs*|*/ccsclient*|/usr/local/sbin/unminimize) continue ;; esac
+        pkgOwned "$f" || echo "$f"
+    done > "$LOG_DIR/non_apt_software.log"
+    command -v snap >/dev/null && snap list 2>/dev/null | awk 'NR>1 && $1 !~ /^(core[0-9]*|snapd|bare|gtk-common-themes|gnome-[0-9-]+|firefox|chromium|snap-store|snapd-desktop-integration|firmware-updater|cups|thunderbird)$/{print "snap: " $1}' >> "$LOG_DIR/non_apt_software.log"
+    command -v flatpak >/dev/null && flatpak list --app --columns=application 2>/dev/null | sed 's/^/flatpak: /' >> "$LOG_DIR/non_apt_software.log"
+    for p in pip3 pip; do command -v $p >/dev/null || continue
+        $p list 2>/dev/null | grep -iE '^(impacket|scapy|pwntools|sqlmap|crackmapexec|netexec|responder|mitmproxy|bloodhound|ldapdomaindump|pypykatz|hashid|paramiko-?expect|shodan|theharvester) ' | sed "s/^/$p: /"
+    done >> "$LOG_DIR/non_apt_software.log"
+    if [[ -s "$LOG_DIR/non_apt_software.log" ]]; then
+        printWarning "Software NOT installed by apt (hand-copied tools, snaps, flatpaks, pip hacking libraries) - review:"
+        sed 's/^/    /' "$LOG_DIR/non_apt_software.log"
+        while read -r f; do
+            case "$f" in
+                snap:*)    yesno "  Remove snap ${f#snap: }?" && snap remove --purge "${f#snap: }" >/dev/null 2>&1 && printStatus "Removed snap ${f#snap: }" ;;
+                flatpak:*) yesno "  Remove flatpak ${f#flatpak: }?" && flatpak uninstall -y "${f#flatpak: }" >/dev/null 2>&1 && printStatus "Removed flatpak ${f#flatpak: }" ;;
+                pip*:*)    p=${f%%:*}; n=$(echo "${f#*: }" | awk '{print $1}'); yesno "  pip-uninstall hacking library $n?" && $p uninstall -y "$n" >/dev/null 2>&1 && printStatus "pip removed $n" ;;
+                /*)        yesno "  $f is not from any package. Quarantine it to $BACKUP_DIR/quarantine/ (no = keep, e.g. a README program)?" &&
+                               { mkdir -p "$BACKUP_DIR/quarantine"; mv -f -- "$f" "$BACKUP_DIR/quarantine/" && printStatus "Quarantined $f"; } ;;
+            esac
+        done < "$LOG_DIR/non_apt_software.log"
+    fi
+
+    # 16. Apache web root (Mint wiki image): directory listing, web shells, world-writable site files
+    if [[ -d /etc/apache2 ]] && command -v apache2ctl >/dev/null 2>&1; then
+        found=()
+        while IFS= read -r f; do found+=("$f"); done < <(grep -rlisE '^[[:space:]]*Options[[:space:]].*(^|[[:space:]])\+?Indexes' /etc/apache2/apache2.conf /etc/apache2/sites-enabled/ /etc/apache2/conf-enabled/ 2>/dev/null; find /var/www -name .htaccess -exec grep -liE '^[[:space:]]*Options[[:space:]].*(^|[[:space:]])\+?Indexes' {} + 2>/dev/null)
+        if [[ ${#found[@]} -gt 0 ]]; then
+            printWarning "Directory listing (Options Indexes) is on in:"; printf '    %s\n' "${found[@]}"
+            if yesno "Turn directory listing off there (Indexes -> -Indexes / removed), then test the Apache config?"; then
+                for f in "${found[@]}"; do
+                    backup_file "$f"; cp -a "$f" "$f.cp-pre"
+                    awk '{
+                        if (tolower($0) ~ /^[[:space:]]*options[[:space:]]/) {
+                            match($0, /^[[:space:]]*/); ind = substr($0, 1, RLENGTH); n = split(substr($0, RLENGTH+1), t, /[[:space:]]+/)
+                            signed = 1; for (i = 2; i <= n; i++) if (t[i] != "" && t[i] !~ /^[+-]/) signed = 0
+                            out = t[1]; k = 0
+                            for (i = 2; i <= n; i++) {
+                                if (t[i] == "") continue
+                                lt = tolower(t[i])
+                                if (signed && lt == "+indexes") t[i] = "-Indexes"
+                                else if (!signed && lt == "indexes") continue
+                                out = out " " t[i]; k++
+                            }
+                            if (k == 0) out = out " None"
+                            print ind out; next
+                        }
+                        print }' "$f.cp-pre" > "$f"
+                done
+                if apache2ctl configtest >/dev/null 2>&1; then
+                    systemctl reload apache2 >/dev/null 2>&1; printStatus "Directory listing off; Apache reloaded."
+                    for f in "${found[@]}"; do rm -f -- "$f.cp-pre"; done
+                else
+                    for f in "${found[@]}"; do mv -f -- "$f.cp-pre" "$f"; done
+                    printError "Apache config test failed - files restored. apache2ctl configtest"
+                fi
+            fi
+        else printStatus "No 'Options Indexes' in the Apache config or .htaccess files."; fi
+        apache2ctl -M 2>/dev/null | grep -E 'autoindex|status_module|info_module|userdir' | sed 's/^/    still loaded:/'
+    fi
+    if [[ -d /var/www ]]; then
+        grep -rlisE 'shell_exec|passthru|proc_open|popen\(|pcntl_exec|system\(\$_|exec\(\$_|eval\((base64_decode|gzinflate|str_rot13|\$_)|assert\(\$_|\$_(GET|POST|REQUEST|COOKIE)\[[^]]*\]\)\s*;|preg_replace\(.*/e' /var/www 2>/dev/null |
+            grep -vE '/(vendor|node_modules|lib/pear)/' > "$LOG_DIR/web_shells.log"
+        sort -u -o "$LOG_DIR/web_shells.log" "$LOG_DIR/web_shells.log"
+        if [[ -s "$LOG_DIR/web_shells.log" ]]; then
+            printWarning "Possible web shells in /var/www (do NOT remove the site's own files):"
+            while IFS= read -r f; do
+                echo "    $f"; grep -nE 'shell_exec|passthru|proc_open|system\(|exec\(|eval\(|assert\(' "$f" 2>/dev/null | head -3 | cut -c1-160 | sed 's/^/        /'
+                yesno "  Quarantine $f ?" && { mkdir -p "$BACKUP_DIR/quarantine"; mv -f -- "$f" "$BACKUP_DIR/quarantine/" && printStatus "Quarantined $f"; }
+            done < "$LOG_DIR/web_shells.log"
+        else printStatus "No web-shell patterns in /var/www."; fi
+        find /var/www -xdev \( -type f -o -type d \) -perm -0002 2>/dev/null > "$LOG_DIR/www_world_writable.log"
+        if [[ -s "$LOG_DIR/www_world_writable.log" ]]; then
+            printWarning "World-writable files/folders in /var/www:"; head -20 "$LOG_DIR/www_world_writable.log" | sed 's/^/    /'
+            yesno "Remove world-write (chmod o-w) on all of them?" && xargs -d '\n' chmod o-w < "$LOG_DIR/www_world_writable.log" && printStatus "o-w applied in /var/www."
+        fi
+    fi
+    printStatus "Round extras done. Logs: $LOG_DIR/{packages_by_date,packages_suspect,games_section,hidden_admins,disguised_files,creator_config_edits,kernels,polling_agents,non_apt_software,web_shells}.log"
+}
+
 run_all() {
     sec_backups
     sec_inventory            # snapshots of packages/services/processes BEFORE anything is changed
@@ -2204,6 +2705,7 @@ run_all() {
     sec_prohibited_files
     sec_updates
     sec_ensure_ssh
+    sec_round_extras         # 12/12 round lessons (XDMCP, extra services, kernels, creator packages, Postfix TLS...)
     sec_verify
 }
 
@@ -2249,7 +2751,7 @@ while true; do
    9) Prohibited software              19) Scoring verification
   10) Prohibited files / media         20) Forensics helper (read-only)
   21) Inventory logs (read-only)       22) CIS benchmark extras
-  23) Browsers + LibreOffice security
+  23) Browsers + LibreOffice security  25) 12/12 round lessons (extra checks)
   A) Run everything in recommended order
   Q) Quit
 MENU
@@ -2262,7 +2764,7 @@ MENU
         13) sec_audit ;;             14) sec_sudo_pam ;;          15) sec_gnome ;;
         16) sec_backdoor_report ;;   17) sec_backdoor_fix ;;      18) sec_ensure_ssh ;;
         19) sec_verify ;;            20) sec_forensics ;;         21) sec_inventory ;;
-        22) sec_cis ;;               23) sec_browsers ;;
+        22) sec_cis ;;               23) sec_browsers ;;          25) sec_round_extras ;;
         a) run_all ;;
         q) break ;;
         *) echo "Unknown choice." ;;

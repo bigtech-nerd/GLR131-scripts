@@ -917,6 +917,14 @@ sec_verify() {
     chk "Malware"                   "No nc/socat listener"                 "! sockstat -46l | awk '{print \$2}' | grep -qxE 'nc|ncat|netcat|socat'"
     chk "Malware"                   "No backdoor cron lines"               "! grep -hvE '^[[:space:]]*#' /var/cron/tabs/* /etc/crontab 2>/dev/null | grep -qE '(^|[[:space:]/])(nc|ncat|socat)[[:space:]]'"
     chk "Prohibited Files"          "No media files in homes"              "[ -z \"\$(find /usr/home -type f \\( -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.mp4' \\) 2>/dev/null)\" ]"
+    chk "Uncategorized OS Settings" "XDMCP disabled"                       "! fbsd_xdmcp_on"
+    chk "Uncategorized OS Settings" "No immutable flags blocking edits"    "check_locks"
+    chk "Service Auditing"          "Bluetooth services off"               "[ \"\$(sysrc -n hcsecd_enable 2>/dev/null)\" != YES ] && [ \"\$(sysrc -n bthidd_enable 2>/dev/null)\" != YES ]"
+    chk "OS Updates"                "Running kernel is the installed one (else reboot)" "[ \"\$(freebsd-version -k)\" = \"\$(freebsd-version -r)\" ]"
+    chk "User Auditing"             "No hidden admins (primary group wheel)" "[ -z \"\$(awk -F: '\$4==0 && \$1!=\"root\" && \$1!=\"toor\"' /etc/passwd)\" ]"
+    chk "Account Policies"          "No 'auth sufficient pam_permit'"      "! grep -qsE '^[[:space:]]*auth[[:space:]]+sufficient[[:space:]]+pam_permit' /etc/pam.d/*"
+    chk "Application Security"      "Postfix TLS-only logins (if installed)" "! command -v postconf || [ \"\$(postconf -h smtpd_tls_auth_only)\" = yes ]"
+    chk "Unwanted Software"         "No games packages (games/*)"          "[ -z \"\$(pkg query '%o' | grep '^games/')\" ]"
     chk "Unwanted Software"         "No nmap/john/hydra/wireshark"         "! pkg info -e nmap && ! pkg info -e john && ! pkg info -e hydra && ! pkg info -e wireshark"
     echo; printf '%s--- Results by scoring category ---%s\n' "$BLUE" "$NC"
     awk -F'|' '{t[$1]++; if($2=="fail") f[$1]++} END {for (c in t) printf "  %-28s %s\n", c, (f[c] ? f[c] " of " t[c] " FAIL" : "all " t[c] " OK")}' "$T" | sort
@@ -924,9 +932,271 @@ sec_verify() {
     echo "  Forensic Questions           answer them yourself (menu 17 helps)"
 }
 
+# ---------------------------------------------------------------- 12/12/2026 state round lessons (menu 19)
+# What the state round taught on the Linux images, carried over to FreeBSD. Every change asks first.
+# Locks (FreeBSD's version of the locked Windows images): immutable flags (chflags schg/uchg/sappnd) make root's
+# own edits fail with "Operation not permitted", and kern.securelevel >= 1 stops even root from clearing schg.
+LOCK_FILES="/etc/rc.conf /etc/rc.conf.local /etc/master.passwd /etc/passwd /etc/group /etc/login.conf /etc/crontab /etc/pf.conf
+/etc/sysctl.conf /boot/loader.conf /etc/ssh/sshd_config /etc/pam.d /etc/hosts /etc/resolv.conf /etc/inetd.conf /usr/local/etc/sudoers
+/usr/local/etc/sudoers.d /usr/local/etc/doas.conf /etc/periodic.conf /var/cron/tabs /root/.ssh /usr/local/etc/postfix/main.cf"
+check_locks() {   # check_locks [fix] -> prints every lock; with "fix" offers to clear them. Returns 1 if something is locked.
+    _locked=""
+    for _f in $LOCK_FILES; do
+        [ -e "$_f" ] || continue
+        for _g in $(find "$_f" -maxdepth 1 2>/dev/null); do
+            _fl=$(ls -ldo "$_g" 2>/dev/null | awk '{print $5}')
+            case "$_fl" in *schg*|*uchg*|*sappnd*|*uappnd*|*sunlnk*|*uunlnk*) _locked="$_locked $_g"; echo "  LOCKED ($_fl): $_g" ;; esac
+        done
+    done
+    _sl=$(sysctl -n kern.securelevel 2>/dev/null)
+    [ -n "$_sl" ] && [ "$_sl" -ge 1 ] && echo "  kern.securelevel is $_sl: root cannot clear system flags (schg) or change some settings until it is lowered (/etc/rc.conf kern_securelevel_enable=NO, then reboot)."
+    [ -n "$_sl" ] && [ "$_sl" -ge 2 ] && echo "  securelevel 2+ also blocks changing the time and writing to mounted disks directly."
+    _pfi=$(sysctl -n security.mac.portacl.enabled 2>/dev/null); [ "$_pfi" = 1 ] && echo "  mac_portacl is loaded (port rules) - check /boot/loader.conf and sysctl security.mac.portacl.rules."
+    for _m in $(kldstat 2>/dev/null | awk 'NR>1 {print $5}' | grep -E '^mac_'); do echo "  MAC policy module loaded: $_m (can block root; review /boot/loader.conf)"; done
+    [ -z "$_locked" ] && { [ -z "$_sl" ] || [ "$_sl" -lt 1 ]; } && return 0
+    [ "$1" = fix ] || return 1
+    if [ -n "$_locked" ] && yesno "Clear the immutable/append-only flags on those files so the script can change them?"; then
+        for _g in $_locked; do
+            chflags noschg,nouchg,nosappnd,nouappnd,nosunlnk,nouunlnk "$_g" 2>/dev/null && ok "Flags cleared: $_g" || err "Cannot clear flags on $_g (securelevel? lower it and reboot)."
+        done
+    fi
+    if [ -n "$_sl" ] && [ "$_sl" -ge 1 ] && yesno "Turn the raised securelevel off at next boot (kern_securelevel_enable=NO; reboot needed)?"; then
+        backup_file /etc/rc.conf; sysrc -q kern_securelevel_enable=NO >/dev/null 2>&1; ok "kern_securelevel_enable=NO - REBOOT, then run the script again."
+    fi
+    return 1
+}
+sec_lockdown() {
+    step "LOCKDOWN CHECK: is anything stopping this script from changing the system?"
+    if check_locks >/dev/null 2>&1; then ok "Nothing is locked (no immutable flags on files the script edits, securelevel <= 0)."; return 0; fi
+    printf '%s=================  CHANGE THESE FIRST  =================%s\n' "$RED" "$NC"
+    echo "These will make the script's edits fail with 'Operation not permitted':"
+    check_locks fix || :
+}
+
+fbsd_xdmcp_on() {
+    for _f in /usr/local/etc/gdm/custom.conf; do
+        [ -f "$_f" ] && awk '{l=tolower($0)} l ~ /^\[xdmcp\]/{s=1;next} l ~ /^\[/{s=0} s && l ~ /^[[:space:]]*enable[[:space:]]*=[[:space:]]*(true|1|yes)/{f=1} END{exit !f}' "$_f" && return 0
+    done
+    for _f in /usr/local/etc/lightdm/lightdm.conf /usr/local/etc/lightdm/lightdm.conf.d/*.conf; do
+        [ -f "$_f" ] && awk '{l=tolower($0)} l ~ /^\[xdmcpserver\]/{s=1;next} l ~ /^\[/{s=0} s && l ~ /^[[:space:]]*enabled[[:space:]]*=[[:space:]]*(true|1|yes)/{f=1} END{exit !f}' "$_f" && return 0
+    done
+    _x=/usr/local/etc/X11/xdm/xdm-config
+    [ -f "$_x" ] && [ "$(sysrc -n xdm_enable 2>/dev/null)" = YES ] && ! grep -qE '^[[:space:]]*DisplayManager\.requestPort:[[:space:]]*0' "$_x" && return 0
+    sockstat -4 -6 -l 2>/dev/null | awk '{print $6}' | grep -qE ':177$'
+}
+fbsd_xdmcp_off() {
+    _f=/usr/local/etc/gdm/custom.conf
+    if [ -f "$_f" ]; then
+        backup_file "$_f"
+        grep -qi '^\[xdmcp\]' "$_f" || printf '\n[xdmcp]\n' >> "$_f"
+        _t=$(mktemp)
+        awk '{l=tolower($0)} l ~ /^\[xdmcp\]/ {print; print "Enable=false"; s=1; next} l ~ /^\[/ {s=0} s && l ~ /^[[:space:]]*#?[[:space:]]*enable[[:space:]]*=/ {next} {print}' "$_f" > "$_t" && cat "$_t" > "$_f"; rm -f "$_t"
+    fi
+    for _f in /usr/local/etc/lightdm/lightdm.conf /usr/local/etc/lightdm/lightdm.conf.d/*.conf; do
+        [ -f "$_f" ] && grep -qi '^\[XDMCPServer\]' "$_f" || continue
+        backup_file "$_f"; _t=$(mktemp)
+        awk '{l=tolower($0)} l ~ /^\[xdmcpserver\]/ {s=1; print; next} l ~ /^\[/ {s=0} s && l ~ /^[[:space:]]*#?[[:space:]]*enabled[[:space:]]*=/ {print "enabled=false"; next} {print}' "$_f" > "$_t" && cat "$_t" > "$_f"; rm -f "$_t"
+    done
+    _f=/usr/local/etc/lightdm/lightdm.conf
+    if [ -f "$_f" ]; then
+        grep -qi '^\[XDMCPServer\]' "$_f" || printf '\n[XDMCPServer]\nenabled=false\n' >> "$_f"
+    fi
+    _x=/usr/local/etc/X11/xdm/xdm-config
+    if [ -f "$_x" ]; then
+        backup_file "$_x"
+        if grep -qE '^[[:space:]]*!?[[:space:]]*DisplayManager\.requestPort' "$_x"; then edit 's/^[[:space:]]*!?[[:space:]]*DisplayManager\.requestPort:.*/DisplayManager.requestPort:	0/' "$_x"
+        else echo 'DisplayManager.requestPort:	0' >> "$_x"; fi
+    fi
+}
+
+sec_round_extras() {
+    step "12/12 STATE ROUND LESSONS"
+    POLL_RE='beacon|implant|c2[-_]?agent|callback|phone[-_]?home|revshell|reverse[-_]?shell|keylog|miner|xmrig|backconnect|pwnkit|meterpreter|sliver|havoc|merlin|empire'
+
+    # 1. Locks first (schg flags / securelevel)
+    check_locks >/dev/null 2>&1 || { warn "Some files are locked - edits to them will fail:"; check_locks fix || :; }
+
+    # 2. XDMCP (plain-text remote login to the login screen) - turning it off SCORED on Debian and Mint
+    if fbsd_xdmcp_on; then
+        warn "XDMCP (remote graphical login, UDP 177) is ON."
+        yesno "Turn XDMCP off in GDM / LightDM / XDM?" && { fbsd_xdmcp_off; ok "XDMCP disabled (takes effect when the display manager restarts)."; }
+    else ok "XDMCP is off."; fi
+
+    # 3. dconf: a restrictive umask leaves the GNOME/MATE lock settings unreadable, so they never apply
+    if [ -d /usr/local/etc/dconf ]; then
+        _bad=$(find /usr/local/etc/dconf \( -type f ! -perm -004 \) -o \( -type d ! -perm -005 \) 2>/dev/null)
+        if [ -n "$_bad" ]; then
+            warn "dconf settings unreadable by users (screen-lock/login settings are ignored):"; echo "$_bad" | sed 's/^/    /'
+            yesno "Make /usr/local/etc/dconf readable (dirs 755, files 644) and run dconf update?" && {
+                find /usr/local/etc/dconf -type d -exec chmod 755 {} + ; find /usr/local/etc/dconf -type f -exec chmod 644 {} +
+                command -v dconf >/dev/null 2>&1 && dconf update; ok "dconf permissions fixed."; }
+        else ok "dconf settings are readable."; fi
+    fi
+
+    # 4. Bluetooth (disabling it SCORED). FreeBSD: hcsecd, sdpd, bthidd and the ng_ubt module.
+    for _s in hcsecd sdpd bthidd; do
+        [ "$(sysrc -n "${_s}_enable" 2>/dev/null)" = YES ] || service "$_s" onestatus >/dev/null 2>&1 || continue
+        yesno "Bluetooth service $_s is enabled. Disable it (no if the README needs Bluetooth)?" && svc_off "$_s"
+    done
+    if kldstat -q -m ng_ubt 2>/dev/null || grep -qsE '^[[:space:]]*ng_ubt_load="?YES' /boot/loader.conf; then
+        yesno "Bluetooth driver ng_ubt is loaded/enabled. Unload it and stop it loading at boot?" && {
+            kldunload ng_ubt 2>/dev/null; backup_file /boot/loader.conf; edit '/^[[:space:]]*ng_ubt_load=/d' /boot/loader.conf; ok "ng_ubt off."; }
+    fi
+
+    # 5. Kernel: patched but not rebooted (the Debian round scored the reboot into the new kernel)
+    _kr=$(freebsd-version -k 2>/dev/null); _rr=$(freebsd-version -r 2>/dev/null)
+    if [ -n "$_kr" ] && [ -n "$_rr" ] && [ "$_kr" != "$_rr" ]; then
+        warn "Installed kernel is $_kr but the running kernel is $_rr: REBOOT (after the forensics answers are saved) to run the patched kernel."
+    else ok "Running kernel ($_rr) is the installed one."; fi
+    [ -d /boot/kernel.old ] && echo "  (/boot/kernel.old is the previous kernel kept by freebsd-update - leave it, it is the rollback.)"
+
+    # 6. What the image creator installed: pkg keeps the install time even when logs are wiped
+    pkg query '%t %n-%v %o' 2>/dev/null | sort -n | awk '{ cmd="date -r " $1 " +%Y-%m-%d"; cmd | getline d; close(cmd); print d, $2, $3 }' > "$LOG_DIR/packages_by_date.log"
+    if [ -s "$LOG_DIR/packages_by_date.log" ]; then
+        _first=$(head -n 1 "$LOG_DIR/packages_by_date.log" | cut -d' ' -f1)
+        echo "Packages installed AFTER the first install day ($_first) - the image creator's additions (full list: $LOG_DIR/packages_by_date.log):"
+        awk -v d="$_first" '$1 != d' "$LOG_DIR/packages_by_date.log" | tail -n 40 | sed 's/^/    /'
+    fi
+    # Games installed without pkg (ManaPlus SCORED on Debian): .desktop launchers with Categories=Game no package owns
+    for _d in /usr/local/share/applications /usr/share/applications /usr/home/*/.local/share/applications /usr/home/*/Desktop; do
+        [ -d "$_d" ] || continue
+        for _f in "$_d"/*.desktop; do
+            [ -f "$_f" ] || continue
+            grep -qiE '^Categories=.*Game' "$_f" || continue
+            pkg_owned "$_f" && continue
+            _ex=$(awk -F= '/^Exec=/{print $2; exit}' "$_f" | awk '{print $1}')
+            warn "Game launcher no package owns: $_f (runs: $_ex)"
+            yesno "Quarantine the launcher$( [ -f "$_ex" ] && ! pkg_owned "$_ex" && echo " and $_ex")?" && { quarantine "$_f"; [ -f "$_ex" ] && ! pkg_owned "$_ex" && quarantine "$_ex"; }
+        done
+    done
+
+    # 7. Hidden admins: primary group wheel / GID 0, duplicate UIDs and names
+    awk -F: '$4==0 && $1!="root" && $1!="toor" {print $1}' /etc/passwd | while read -r _u; do
+        warn "$_u has wheel (GID 0) as its PRIMARY group - a hidden admin (su to root works for it)."
+        inlist "$_u" $AUTH_ADMINS && { echo "  ($_u is an authorized admin - leaving it)"; continue; }
+        yesno "Give $_u its own primary group instead (pw usermod $_u -g $_u)?" </dev/tty && {
+            pw groupshow "$_u" >/dev/null 2>&1 || pw groupadd "$_u"; pw usermod "$_u" -g "$_u" && ok "$_u primary group is now $_u."; }
+    done
+    _dup=$(awk -F: '{print $3}' /etc/passwd | sort | uniq -d | grep -vx 0); [ -n "$_dup" ] && warn "Duplicate UIDs: $_dup (two names share one account) - check /etc/passwd."
+    _dup=$(awk -F: '{print $1}' /etc/passwd | sort | uniq -d); [ -n "$_dup" ] && warn "Duplicate user names: $_dup"
+    _dup=$(awk -F: '{print $3}' /etc/group | sort | uniq -d); [ -n "$_dup" ] && warn "Duplicate GIDs: $_dup (a group may silently be wheel/operator)"
+    awk -F: '$3==0 && $1!="wheel" {print $1}' /etc/group | while read -r _g; do warn "Group $_g has GID 0 (same as wheel)."; done
+
+    # 8. Extended ACLs on the account files (a '+' after the mode)
+    for _f in /etc/master.passwd /etc/spwd.db /etc/passwd /etc/pwd.db /etc/group /usr/local/etc/sudoers; do
+        [ -e "$_f" ] || continue
+        if ls -ld "$_f" | awk '{exit ($1 ~ /\+$/) ? 0 : 1}'; then
+            warn "$_f has an extended ACL:"; getfacl "$_f" 2>/dev/null | grep -v '^#' | sed 's/^/    /'
+            yesno "Remove the extra ACL entries from $_f (setfacl -b)?" && setfacl -b "$_f" && ok "ACL removed: $_f"
+        fi
+    done
+
+    # 9. PAM: old copies with nullok / permit-anything lines
+    for _f in /etc/pam.d/*; do
+        case "$_f" in *.bak|*.old|*.orig|*-old|*~|*.save|*.dist) ;; *) continue ;; esac
+        [ -f "$_f" ] || continue
+        warn "Old PAM copy: $_f (an 'include' can pull it in)."
+        yesno "Move $_f to $BACKUP_DIR?" && mv "$_f" "$BACKUP_DIR/" && ok "Moved $_f"
+    done
+    grep -nE '^[[:space:]]*auth[[:space:]]+sufficient[[:space:]]+pam_permit' /etc/pam.d/* 2>/dev/null | while IFS= read -r _l; do
+        err "PAM lets anyone in: $_l"
+    done
+    _pf=$(grep -lE '^[[:space:]]*auth[[:space:]]+sufficient[[:space:]]+pam_permit' /etc/pam.d/* 2>/dev/null)
+    if [ -n "$_pf" ] && yesno "Comment out those 'auth sufficient pam_permit' lines?"; then
+        for _f in $_pf; do backup_file "$_f"; edit 's/^([[:space:]]*auth[[:space:]]+sufficient[[:space:]]+pam_permit.*)/#\1/' "$_f"; ok "Fixed $_f"; done
+    fi
+
+    # 10. Postfix (if installed): TLS-only logins SCORED on the Debian mail relay
+    if command -v postconf >/dev/null 2>&1 && [ -d /usr/local/etc/postfix ]; then
+        echo "Postfix settings that matter:"
+        postconf smtpd_tls_auth_only smtpd_use_tls smtpd_tls_security_level broken_sasl_auth_clients smtpd_sasl_auth_enable mynetworks smtpd_relay_restrictions 2>/dev/null | sed 's/^/    /'
+        _leak=$(postconf -n 2>/dev/null | grep -E '^(always_bcc|sender_bcc_maps|recipient_bcc_maps)[[:space:]]*=[[:space:]]*[^[:space:]]')
+        [ -n "$_leak" ] && err "Hidden copies of mail: $_leak"
+        postconf -h mynetworks 2>/dev/null | grep -qE '(^|[ ,])0\.0\.0\.0/0|::/0' && err "mynetworks is the whole Internet (open relay)."
+        if yesno "Harden Postfix (TLS-only logins, no VRFY, plain banner, no open relay, remove hidden BCC copies; it keeps running)?"; then
+            cp -p /usr/local/etc/postfix/main.cf "$BACKUP_DIR/main.cf.round_extras"
+            postconf -e 'disable_vrfy_command = yes' 'smtpd_helo_required = yes' 'smtpd_banner = $myhostname ESMTP' 'broken_sasl_auth_clients = no' \
+                'smtpd_relay_restrictions = permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination'
+            postconf -h mynetworks | grep -qE '(^|[ ,])0\.0\.0\.0/0|::/0' && postconf -e 'mynetworks = 127.0.0.0/8 [::1]/128'
+            [ -n "$_leak" ] && postconf -X always_bcc sender_bcc_maps recipient_bcc_maps
+            _cert=$(postconf -h smtpd_tls_cert_file 2>/dev/null)
+            if [ -n "$_cert" ] && [ -f "$_cert" ]; then postconf -e 'smtpd_tls_security_level = may' 'smtpd_use_tls = yes' 'smtpd_tls_auth_only = yes'
+            else warn "No TLS certificate configured (smtpd_tls_cert_file) - TLS-only logins NOT turned on (logins would break)."; fi
+            if postfix check >/dev/null 2>&1; then postfix reload >/dev/null 2>&1; ok "Postfix hardened (postfix check passed)."
+            else err "postfix check failed - restoring main.cf."; cp -p "$BACKUP_DIR/main.cf.round_extras" /usr/local/etc/postfix/main.cf; postfix reload >/dev/null 2>&1; fi
+        fi
+    fi
+
+    # 11. Polling agents / beacons outside pkg (several hid under harmless names on Mint)
+    find /usr/local/bin /usr/local/sbin /usr/local/etc/rc.d /usr/local/libexec /opt /root /usr/home /tmp /var/tmp -maxdepth 3 -type f 2>/dev/null |
+    while read -r _f; do
+        case "$_f" in *ccs*|*CCS*|*"/$_SCOREDIR"*|"$BACKUP_DIR"/*|"$LOG_DIR"/*|"$SELF") continue ;; esac
+        pkg_owned "$_f" && continue
+        _hit=""
+        echo "${_f##*/}" | grep -qiE "$POLL_RE" && _hit="name"
+        if [ -z "$_hit" ] && [ "$(head -c 2 "$_f" 2>/dev/null)" = '#!' ]; then
+            grep -qE '(^|[^A-Za-z0-9_.-])(fetch|curl|wget|nc|ncat|socat)[[:space:]]' "$_f" 2>/dev/null && grep -qE '(while|sleep|/dev/tcp|-e[[:space:]]*/bin/(ba)?sh)' "$_f" 2>/dev/null && _hit="script calls home in a loop"
+        fi
+        [ -n "$_hit" ] && echo "$_f|$_hit"
+    done > "$LOG_DIR/polling_agents.log"
+    if [ -s "$LOG_DIR/polling_agents.log" ]; then
+        while IFS='|' read -r _f _why; do
+            warn "Possible polling agent ($_why): $_f"; head -n 5 "$_f" 2>/dev/null | cut -c1-100 | sed 's/^/      | /'
+            yesno "Quarantine $_f?" </dev/tty && quarantine "$_f"
+        done < "$LOG_DIR/polling_agents.log"
+    else ok "No polling agents outside pkg found."; fi
+
+    # 12. Disguised files in homes (media or archives renamed to .txt/.dat/.log)
+    find /usr/home /root -type f -size +20k 2>/dev/null | while read -r _f; do
+        protected_file "$_f" && continue
+        _mt=$(file -b --mime-type "$_f" 2>/dev/null)
+        case "$_mt" in audio/*|video/*|application/zip|application/x-rar*|application/x-7z*|application/x-tar|application/gzip|application/x-xz)
+            case "$(lower "$_f")" in *.mp3|*.ogg|*.wav|*.flac|*.mp4|*.avi|*.mkv|*.mov|*.zip|*.rar|*.7z|*.tar|*.tgz|*.gz|*.xz|*.txz) ;; *) echo "$_f|$_mt" ;; esac ;;
+        esac
+    done > "$LOG_DIR/disguised_files.log"
+    while IFS='|' read -r _f _mt; do
+        warn "Disguised file: $_f is really $_mt"
+        yesno "Delete $_f?" </dev/tty && rm -f "$_f" && ok "Deleted $_f"
+    done < "$LOG_DIR/disguised_files.log"
+
+    # 13. Apache (Mint lessons): directory listing, web shells, world-writable web files
+    _ac=/usr/local/etc/apache24
+    if [ -d "$_ac" ]; then
+        _ix=$(grep -rlE '^[[:space:]]*Options[[:space:]]([^#]*[[:space:]])?[+]?Indexes([[:space:]]|$)' "$_ac" 2>/dev/null | grep -v '\.cp-pre$')
+        if [ -n "$_ix" ] && yesno "Directory listing (Options Indexes) is on in: $(echo $_ix). Turn it off?"; then
+            for _f in $_ix; do
+                cp -p "$_f" "$_f.cp-pre"; _t=$(mktemp)
+                awk '{ if ($0 ~ /^[ \t]*Options[ \t]/ && $0 ~ /[ \t+]Indexes([ \t]|$)/) {
+                         n = split($0, w, /[ \t]+/); out = ""; signed = 1; keep = 0
+                         for (i = 1; i <= n; i++) if (w[i] != "" && tolower(w[i]) != "options" && w[i] !~ /^[+-]/) signed = 0
+                         for (i = 1; i <= n; i++) { if (w[i] == "" || tolower(w[i]) == "options") continue
+                             if (w[i] == "+Indexes") { out = out " -Indexes"; keep++ } else if (w[i] == "Indexes") { } else { out = out " " w[i]; keep++ } }
+                         match($0, /^[ \t]*/); ind = substr($0, 1, RLENGTH)
+                         print ind "Options" (keep ? out : " None"); next }
+                       print }' "$_f" > "$_t" && cat "$_t" > "$_f"; rm -f "$_t"
+            done
+            if apachectl configtest >/dev/null 2>&1; then service apache24 graceful >/dev/null 2>&1; ok "Directory listing off."
+            else err "apachectl configtest failed - restoring."; for _f in $_ix; do cp -p "$_f.cp-pre" "$_f"; done; fi
+        fi
+    fi
+    for _w in /usr/local/www /var/www; do
+        [ -d "$_w" ] || continue
+        grep -rlIE '(shell_exec|passthru|system|exec|popen|proc_open|assert|eval)[[:space:]]*\([[:space:]]*\$_(GET|POST|REQUEST|COOKIE)|eval[[:space:]]*\([[:space:]]*(base64_decode|gzinflate|str_rot13)' "$_w" 2>/dev/null |
+        while read -r _f; do
+            pkg_owned "$_f" && continue
+            err "Web shell: $_f"; grep -nE 'shell_exec|passthru|system|eval|base64_decode' "$_f" | head -n 3 | cut -c1-120 | sed 's/^/      | /'
+            yesno "Quarantine $_f?" </dev/tty && quarantine "$_f"
+        done
+        _ww=$(find "$_w" -type f -perm -002 2>/dev/null)
+        [ -n "$_ww" ] && { warn "World-writable web files:"; echo "$_ww" | head -n 20 | sed 's/^/    /'; yesno "Remove world-write on them (chmod o-w)?" && echo "$_ww" | while read -r _f; do chmod o-w "$_f"; done; }
+    done
+    command -v php >/dev/null 2>&1 && php -i 2>/dev/null | grep -qE '^expose_php => On' && warn "PHP expose_php = On - set expose_php = Off in /usr/local/etc/php.ini"
+    ok "12/12 round lessons done."
+}
+
 run_all() {
-    sec_backups; sec_backdoor_report; sec_users; sec_groups; sec_password_policy; sec_reset_passwords; sec_kernel
-    sec_services; sec_firewall; sec_sudo; sec_misc; sec_audit; sec_backdoor_fix; sec_software; sec_files; sec_updates; sec_verify
+    sec_backups; sec_lockdown; sec_backdoor_report; sec_users; sec_groups; sec_password_policy; sec_reset_passwords; sec_kernel
+    sec_services; sec_firewall; sec_sudo; sec_misc; sec_audit; sec_backdoor_fix; sec_software; sec_files; sec_round_extras; sec_updates; sec_verify
 }
 
 # ================================================================ start
@@ -939,6 +1209,7 @@ while :; do
     case "$(lower "$REPLY")" in yes|y) break ;; helper|h) sec_forensics ;; *) echo "Do forensics first. Exiting."; exit 1 ;; esac
 done
 log "Started; forensics confirmed."
+sec_lockdown      # first: list anything that would block the script ("change these first")
 ask "Packages the README says are REQUIRED (space-separated, blank = none):"; KEEP_PKGS="$KEEP_PKGS $REPLY"
 for p in $REPLY; do pkg_installed "$p" || { yesno "$p is REQUIRED but not installed. Install it now?" && env ASSUME_ALWAYS_YES=yes pkg install -y "$p" </dev/null >/dev/null 2>&1 && ok "Installed $p"; }; done
 
@@ -954,6 +1225,8 @@ while :; do
    7) Services (rc.conf) + SSH         16) Backdoor REMEDIATION (quarantine)
    8) Firewall (pf / ipfw)             17) Forensics helper (read-only)
    9) sudo / doas / su                 18) Verification (by scoring category)
+  19) 12/12 round lessons (XDMCP, Bluetooth, hidden admins, Postfix TLS, beacons, web shells, kernel reboot)
+  20) Lockdown check (immutable flags / securelevel) + unlock
   A) Run everything in recommended order
   Q) Quit
 MENU
@@ -963,7 +1236,7 @@ MENU
         5) sec_reset_passwords ;; 6) sec_kernel ;;         7) sec_services ;;        8) sec_firewall ;;
         9) sec_sudo ;;           10) sec_software ;;       11) sec_files ;;          12) sec_updates ;;
         13) sec_misc ;;          14) sec_audit ;;          15) sec_backdoor_report ;; 16) sec_backdoor_fix ;;
-        17) sec_forensics ;;     18) sec_verify ;;
+        17) sec_forensics ;;     18) sec_verify ;;         19) sec_round_extras ;;   20) sec_lockdown ;;
         a) run_all ;;
         q) break ;;
         *) echo "Unknown choice." ;;
